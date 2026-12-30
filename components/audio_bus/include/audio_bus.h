@@ -20,3 +20,6 @@ uint32_t audio_bus_sample_rate(void);
 void audio_bus_begin_write(void);
 esp_err_t audio_bus_finish_write(const void *data, size_t bytes,
                                  size_t *written, uint32_t timeout_ms);
+
+void audio_bus_reference(bool enabled);
+void audio_bus_read_reference(int16_t *stereo512);

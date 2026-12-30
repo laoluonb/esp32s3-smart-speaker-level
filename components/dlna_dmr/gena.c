@@ -1,5 +1,6 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_log.h"
 #include "esp_random.h"
 #include "freertos/semphr.h"
 #include "internal.h"
@@ -8,7 +9,7 @@
 typedef struct {
   char sid[48], url[384];
   int service;
-  int64_t until;
+  int64_t until, retry_at;
   unsigned seq, version, failures;
 } subscription;
 static subscription subs[NS];
@@ -51,9 +52,17 @@ esp_err_t subscribe(httpd_req_t *r) {
   int64_t now = esp_timer_get_time();
   bool ok = false;
   portENTER_CRITICAL(&spin);
+  int reuse = -1;
+  if (fresh)
+    for (int i = 0; i < NS; i++) {
+      if (subs[i].service == service && !strcmp(subs[i].url, cb + 1)) {
+        reuse = i;
+        break;
+      }
+    }
   for (int i = 0; i < NS; i++) {
     subscription *p = subs + i;
-    if (fresh ? p->until <= now
+    if (fresh ? (reuse >= 0 ? i == reuse : p->until <= now)
               : (p->until > now && p->service == service &&
                  !strcmp(p->sid, sid))) {
       if (fresh) {
@@ -62,6 +71,8 @@ esp_err_t subscribe(httpd_req_t *r) {
         strcpy(p->url, cb + 1);
         memcpy(p->url, "http://", 7);
       }
+      p->retry_at = 0;
+      p->failures = 0;
       p->until = remove ? 0 : now + 1800000000LL;
       ok = true;
       break;
@@ -149,6 +160,7 @@ void events(void *arg) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(150));
     stream_player_snapshot(p);
+    unsigned previous_end = old->end_event;
     if (p->end_event != old->end_event || p->state != old->state ||
         p->track != old->track || p->duration_ms != old->duration_ms)
       rev[0]++;
@@ -160,23 +172,34 @@ void events(void *arg) {
       subscription *sub = &subs[i];
       int64_t now = esp_timer_get_time();
       portENTER_CRITICAL(&spin);
-      bool send = sub->until > now && sub->version != rev[sub->service];
+      bool send = sub->until > now && sub->version != rev[sub->service] &&
+                  (now >= sub->retry_at ||
+                   (sub->service == 0 && p->end_event != previous_end));
       if (send) {
         *copy = *sub;
-        sub->seq++;
-        sub->version = rev[sub->service];
       }
       portEXIT_CRITICAL(&spin);
       if (send) {
         bool ok = notify(copy, p);
+        if (copy->service == 0 &&
+            (!ok || copy->failures || previous_end != p->end_event))
+          ESP_LOGI("gena", "%s seq=%u retry=%u delivered=%d", transport(p),
+                   copy->seq, copy->failures, ok);
         portENTER_CRITICAL(&spin);
         if (!strcmp(sub->sid, copy->sid)) {
-          if (ok)
+          if (ok) {
             sub->failures = 0;
-          else if (++sub->failures >= 2)
-            sub->until = 0;
-          else
-            sub->version = 0;
+            sub->retry_at = 0;
+            sub->version = rev[sub->service];
+            if (++sub->seq == 0)
+              sub->seq = 1;
+          } else {
+            // A sleeping phone may miss multiple callbacks. Retry the latest
+            // state with the same SEQ until renewal, unsubscribe or expiry.
+            if (sub->failures < 6)
+              sub->failures++;
+            sub->retry_at = esp_timer_get_time() + (250000LL << sub->failures);
+          }
         }
         portEXIT_CRITICAL(&spin);
       }

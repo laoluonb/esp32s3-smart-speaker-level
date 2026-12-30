@@ -281,13 +281,14 @@ static void execute_and_reply(int id) {
 }
 
 static void feed_task(void *arg) {
-  converter_t converter = {0};
+  converter_t converter = {0}, ref_converter = {0};
+  int16_t *ref = mono + 1024, *ref16 = ref + 1024;
   int fill = 0, peak_l = 0, peak_r = 0;
   unsigned elapsed = 0, logs = 0;
   for (;;) {
     uint32_t hz;
     size_t bytes;
-    esp_err_t e = audio_bus_read(stereo, 384 * 4, &bytes, &hz);
+    esp_err_t e = audio_bus_read(stereo, 512 * 4, &bytes, &hz);
     if (!bytes) {
       if (e)
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -307,14 +308,21 @@ static void feed_task(void *arg) {
         peak_r = ar;
     }
     size_t count = voice_convert(&converter, hz, stereo, frames, mono);
+    audio_bus_read_reference(ref);
+    voice_convert(&ref_converter, hz, ref, frames, ref16);
     if (atomic_load(&feed_paused)) {
       fill = 0;
       continue;
     }
     for (size_t i = 0; i < count; i++) {
-      input[fill++] = mono[i];
+      input[fill] = mono[i];
+      input[2 * feed_n + fill++] = ref16[i];
       if (fill == feed_n) {
         mic_condition(input, feed_n);
+        for (int j = feed_n - 1; j >= 0; --j) {
+          input[2 * j + 1] = input[2 * feed_n + j];
+          input[2 * j] = input[j];
+        }
         afe->feed(front, input);
         fill = 0;
       }
@@ -322,8 +330,7 @@ static void feed_task(void *arg) {
     elapsed += count;
     if (elapsed >= 16000) {
       if (logs < 3 || logs % 60 == 0 || (peak_l > 1500 && logs % 5 == 0))
-        ESP_LOGI(TAG,
-                 "RX %u->16k L=%d R=%d stack=%u heap=%u psram=%u",
+        ESP_LOGI(TAG, "RX %u->16k L=%d R=%d stack=%u heap=%u psram=%u",
                  (unsigned)hz, peak_l, peak_r,
                  (unsigned)uxTaskGetStackHighWaterMark(NULL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL |
@@ -356,9 +363,8 @@ static void detect_task(void *arg) {
           top = abs(x);
       }
       if (!deadline)
-        voiced = (voiced << 1) |
-                 (r->vad_state == VAD_SPEECH &&
-                  energy >= (uint64_t)n * 80 * 80);
+        voiced = (voiced << 1) | (r->vad_state == VAD_SPEECH &&
+                                  energy >= (uint64_t)n * 80 * 80);
     } else {
       voiced = 0;
     }
@@ -514,10 +520,11 @@ esp_err_t voice_sr_start(void) {
   if (!wn || !name)
     return ESP_ERR_NOT_FOUND;
   afe_config_t *cfg =
-      afe_config_init("M", models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
+      afe_config_init("MR", models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
   if (!cfg)
     return ESP_ERR_NO_MEM;
-  cfg->aec_init = false;
+  cfg->aec_init = true;
+  cfg->aec_mode = AEC_MODE_SR_LOW_COST;
   cfg->wakenet_init = true;
   cfg->wakenet_model_name = wn;
   cfg->wakenet_mode = DET_MODE_90;
@@ -546,15 +553,15 @@ esp_err_t voice_sr_start(void) {
     mn->set_det_threshold(net, CONFIG_SPEAKER_CMD_THRESHOLD / 100.f);
   feed_n = afe->get_feed_chunksize(front);
   cmd_n = mn->get_samp_chunksize(net);
-  if (feed_n <= 0 || cmd_n <= 0 || afe->get_feed_channel_num(front) != 1)
+  if (feed_n <= 0 || cmd_n <= 0 || afe->get_feed_channel_num(front) != 2)
     return ESP_ERR_INVALID_SIZE;
-  stereo = heap_caps_calloc(1536 + feed_n + cmd_n, 2,
+  stereo = heap_caps_calloc(4096 + 3 * feed_n + cmd_n, 2,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!stereo)
     return ESP_ERR_NO_MEM;
-  mono = stereo + 768;
-  input = mono + 768;
-  command = input + feed_n;
+  mono = stereo + 1024;
+  input = mono + 3072;
+  command = input + 3 * feed_n;
   TaskHandle_t detect = NULL;
   if (xTaskCreatePinnedToCore(detect_task, "sr_detect", 8192, NULL, 6, &detect,
                               1) != pdPASS)
@@ -565,8 +572,8 @@ esp_err_t voice_sr_start(void) {
     return ESP_ERR_NO_MEM;
   }
   ui_voice(false, NULL);
-  ESP_LOGI(TAG, "ready %s + %s, %u phrases, cmd_thr=%.2f feed=%d cmd=%d", wn,
-           name, (unsigned)(sizeof phrases / sizeof *phrases),
+  ESP_LOGI(TAG, "ready MR/AEC %s + %s, %u phrases, cmd_thr=%.2f feed=%d cmd=%d",
+           wn, name, (unsigned)(sizeof phrases / sizeof *phrases),
            CONFIG_SPEAKER_CMD_THRESHOLD / 100.f, feed_n, cmd_n);
   return ESP_OK;
 }

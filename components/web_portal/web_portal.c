@@ -138,6 +138,7 @@ static esp_err_t handle_status(httpd_req_t *req) {
     cJSON_AddStringToObject(pl, "protocol", p->protocol);
     cJSON_AddNumberToObject(pl, "volume", p->volume);
     cJSON_AddBoolToObject(pl, "mute", p->mute);
+    cJSON_AddBoolToObject(pl,"phones",p->phones);
     cJSON_AddNumberToObject(pl, "position_ms", p->position_ms);
     cJSON_AddNumberToObject(pl, "duration_ms", p->duration_ms);
     cJSON_AddNumberToObject(pl, "rate", p->rate);
@@ -315,6 +316,8 @@ static esp_err_t handle_control(httpd_req_t *req) {
       ui_show_vol_osd();
       free(p);
     }
+  } else if (!strcmp(cmd,"phones")) {
+    stream_player_phones(val!=0);
   } else if (!strcmp(cmd, "page")) {
     if (val >= UI_HOME && val <= UI_LEVEL) {
       ui_help_close();

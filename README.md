@@ -16,12 +16,19 @@
 
 ### 1. DLNA 无线音箱 + 异步同步歌词
 - 完整 UPnP DMR 媒体渲染器（端口 `8080`），兼容网易云音乐、QQ 音乐、酷狗、系统媒体投屏等客户端。
-- 原生软解 **MP3 / WAV(PCM) / FLAC / AAC / M4A**，配备 384 KiB PSRAM 环形缓冲、HTTP/HTTPS 拉流、Range 断点续传、GENA 状态推送、**±15 秒快进/快退** 与 15 首播放历史。
+- 原生软解 **MP3 / WAV(PCM) / FLAC / AAC / M4A**，配备 1 MiB PSRAM 环形缓冲、HTTP/HTTPS 拉流、Range 断点续传、GENA 状态推送、**±15 秒快进/快退** 与 15 首播放历史。
 - 独立歌词拉取任务（酷狗 + LRCLIB 双源择优匹配时长），支持时间插值扫色滚动歌词与黑胶旋转动效。
+
+#### 投屏、耳机和后台续播
+
+- 手机网页的「切换到耳机」关闭板载功放，绕过扬声器混音和 260 Hz 高通，保留左右声道。插拔耳机后手动切换，开机默认为扬声器。高于 48 kHz 的输入分级低通降采样，超过 16 位的 WAV/FLAC 加三角抖动后转为 16 位输出。
+- 起播按约 0.5 秒数据量取 4–128 KiB，欠载按约 0.75 秒取 4–256 KiB；实际还受网络、解码器最小读块、容器头大小和功放时序影响。跳转时 FLAC 使用帧搜索和索引，M4A 的普通 AAC-LC 音轨通过 MP4 样本表定位并重新打包为 ADTS。服务器不支持 Range、缺少文件长度或不支持的容器结构可能退回顺序解码。
+- 安卓网易云投屏时允许后台运行。音箱会重试未送达的 GENA 通知；若收到 `SetNextAVTransportURI`，曲终可直接播放下一首，并接受曲终后 5 秒内迟到的下一首。若只见 `EOF: next=0`，且之后没有新的 `SetAVTransportURI` 或 `SetNextAVTransportURI`，手机尚未提供下一首地址。`delivered=0` 表示手机回调没有成功。音箱无法从当前地址推断私人歌单。
+- `player` 日志每 3 秒打印播放位置、缓存、欠载计数以及内部内存余量。升级旧工程时请重新从 `sdkconfig.defaults` 生成配置，避免沿用旧的 Wi-Fi 和 TCP 参数。
 
 ### 2. “小爱同学”离线唤醒 + 61 条命令 + 42 条中文语音应答
 - 集成 **ESP-SR 2.6.2**（`wn9_xiaoaitongxue` 唤醒模型 + `mn6_cn` 中文量化命令词模型），断网即可独立运行。
-- 支持 **22 类共 61 条**离线中文语音指令，内置 **42 条微软晓晓中文女声 IMA-ADPCM 语音**（仅占 270 KiB Flash `.rodata`，**0 B RAM**）：
+- 支持 **22 类共 61 条**离线中文语音指令，内置 **42 条中文女声 IMA-ADPCM 语音**（仅占 270 KiB Flash `.rodata`，**0 B RAM**）：
   - 唤醒后实时“叮 + 我在”语音回应 + 板载红色 LED D1 亮灯提示；
   - 所有控制指令执行完毕均有清晰语音反馈；
   - 支持 **实时语音播报当前 X / Y 轴倾角**（精确到 `0.1°`，与屏幕显示零偏差）。
@@ -160,17 +167,17 @@ idf.py -p COM4 -b 460800 flash monitor
 | **I2C0 共享总线** | `SDA=GPIO41`, `SCL=GPIO42` | 挂载 XL9555 (`0x20`)、ES8388 (`0x10`)、QMA6100P (`0x12`)，全局互斥锁保护 |
 | **XL9555 IO 扩展** | `P0.2` / `P1.2` / `P1.3` / `P1.4~1.7` | 功放使能（低有效）/ LCD 复位 / LCD 背光 / 物理按键 `K0~K3` |
 | **ST7789 SPI2 LCD** | `SCLK=12`, `MOSI=11`, `CS=21`, `DC=40` | 20 MHz SPI，运行时动态切换 MADCTL 四向旋转（240×320 ↔ 320×240） |
-| **ES8388 I2S0 音频** | `MCLK=3`, `BCLK=46`, `WS=9`, `DOUT=10`, `DIN=14` | 16-bit 双声道、`8 × 512` 帧 DMA，差分驻极体话筒接 `LIN1/RIN1` |
+| **ES8388 I2S0 音频** | `MCLK=3`, `BCLK=46`, `WS=9`, `DOUT=10`, `DIN=14` | 16-bit 双声道、`6 × 512` 帧 DMA，差分驻极体话筒接 `LIN1/RIN1` |
 | **LED D1 / BOOT** | `GPIO1`（低电平点亮）/ `GPIO0` | 语音唤醒状态红灯 / 返回主页 & 长按全局帮助键 |
 
 ### 音频抗爆音与采集关键调优
-- **驻极体麦克风差分修正**：V1.4 单颗话筒在 ES8388 下双声道反相，采集端采用 32-bit 精确 `(L - R) / 2` 差分校正 + 远场 AGC，彻底避免 `(L + R) / 2` 人声抵消。
-- **全链路消除语音后喇叭爆音**：
-  - ES8388 模拟输出上限锁定 `0x1e`（`0 dB`）、`PA_TRIM = 0`，避免 MD8002A 小喇叭削顶失真；
-  - DAC 启用 `48 ms @ 16 kHz` 硬件软静音斜坡，配合 `55 ms` 功放关断时序，杜绝直流阶跃爆音；
-  - `safe_set_sample_rate()` 保证仅在 DAC 静音且功放关闭后才切换 I2S 时钟，并避免播音期间反复切回 `16 kHz`；
-  - 语音闪避（Ducking）延迟至零电平点生效，恢复播放时叠加 `8 ms` 平滑淡入与 `220 Hz` 二阶高通 + 软拐点限幅；
-  - TTS 播报期间暂停 AFE 喂数，彻底消除高音量回声导致的 Ringbuffer 溢出与自唤醒。
+- **语音前端**：ES8388 硬件差分输入，取左 ADC；播放完成回调提供扬声器参考，两路同步转 16 kHz，按 MR 交织送入 ESP-SR AEC。
+- **播放切换与语音防爆音**：
+  - ES8388 模拟输出上限锁定 `0x1e`（`0 dB`）、`PA_TRIM = 3`，避免 MD8002A 小喇叭削顶失真；
+  - DAC 启用 `48 ms @ 16 kHz` 硬件软静音斜坡，按采样率等待斜坡完成，切换时钟后等待旧 DMA 数据排空，再开功放并淡入；
+  - 独立 `codec_ctl` 任务确保仅在 DAC 静音且功放关闭后才切换 I2S 时钟，并避免播音期间反复切回 `16 kHz`；
+  - 语音闪避（Ducking）延迟至零电平点生效，恢复播放时叠加 `10 ms` 平滑淡入；扬声器使用 `260 Hz` 二阶高通和包络限幅；
+  - 语音助手播报期间暂停 AFE 喂数，降低自唤醒概率。
 
 ---
 
@@ -228,4 +235,4 @@ esp32s3-smart-speaker-level/
 
 - 本项目源码采用 [MIT License](LICENSE) 开源。
 - 内置点阵字库相关字体遵循 SIL Open Font License，详见 [`licenses/`](licenses/)。
-- 音频解码与离线语音能力基于 [Espressif ESP-IDF](https://github.com/espressif/esp-idf)、[ESP-SR](https://github.com/espressif/esp-sr)、`minimp3` 与 `dr_flac`。
+- 音频解码与离线语音能力基于 [Espressif ESP-IDF](https://github.com/espressif/esp-idf)、[ESP-SR](https://github.com/espressif/esp-sr)、`minimp3`、`dr_flac` 与 [minimp4](https://github.com/lieff/minimp4/tree/8396b5b8128284fe1c6068a2028e3e42005aa03b)（CC0，许可见文件头）。

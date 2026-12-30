@@ -3,6 +3,7 @@
 #include "esp_audio_simple_dec.h"
 #include "esp_audio_simple_dec_default.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include <stdlib.h>
 #include <string.h>
 #define MINIMP3_IMPLEMENTATION
@@ -14,11 +15,13 @@
 #define DR_FLAC_NO_OGG
 #define DR_FLAC_NO_SIMD
 #include "dr_flac.h"
+#include "dsp.h"
 // Owned exclusively by the decode task. Keep large, persistent objects off its
 // stack.
 typedef struct {
   mp3dec_t mp;
   int16_t pcm[2304];
+  drflac_int32 wide[2048];
   uint8_t data[16384];
   size_t valid;
   uint64_t cursor;
@@ -47,15 +50,21 @@ static size_t read_bytes(void *ctx, void *dst, size_t n) {
   return k;
 }
 static drflac_bool32 forward(void *ctx, int delta, drflac_seek_origin origin) {
-  if (delta < 0 || origin == DRFLAC_SEEK_END)
+  session_t *d = ctx;
+  if (origin == DRFLAC_SEEK_END || delta < 0)
     return 0;
-  size_t n = delta;
-  if (origin == DRFLAC_SEEK_SET) {
-    if (n < w->cursor)
-      return 0;
-    n -= w->cursor;
+  uint64_t pos =
+      origin == DRFLAC_SEEK_SET ? (uint64_t)delta : w->cursor + delta;
+  if (pos >= w->cursor &&
+      (pos - w->cursor <= 65536 || !d->target || !d->length)) {
+    size_t n = pos - w->cursor;
+    return read_bytes(ctx, NULL, n) == n;
   }
-  return read_bytes(ctx, NULL, n) == n;
+  if (!d->target || !stream_reposition(d, pos))
+    return 0;
+  w->cursor = pos;
+  w->valid = 0;
+  return 1;
 }
 static drflac_bool32 tell(void *ctx, drflac_int64 *pos) {
   *pos = w->cursor;
@@ -63,13 +72,19 @@ static drflac_bool32 tell(void *ctx, drflac_int64 *pos) {
 }
 static bool flac(session_t *d) {
   drflac *a = drflac_open(read_bytes, forward, tell, d, NULL);
-  if (!a)
+  if (!a) {
+    ESP_LOGW("player", "drflac_open failed");
     return false;
+  }
   format_info *f = &d->fmt;
   f->kind = FLAC;
   f->rate = a->sampleRate;
   f->channels = a->channels;
+  ESP_LOGI("player", "FLAC open: %u Hz %u ch %u bit", (unsigned)a->sampleRate,
+           (unsigned)a->channels, (unsigned)a->bitsPerSample);
   if (!f->rate || f->channels > 2) {
+    ESP_LOGW("player", "FLAC unsupported: rate=%u ch=%u", (unsigned)f->rate,
+             (unsigned)f->channels);
     drflac_close(a);
     return false;
   }
@@ -78,7 +93,35 @@ static bool flac(session_t *d) {
   uint64_t frame = 0;
   unsigned n;
   bool ok = true;
-  while ((n = drflac_read_pcm_frames_s16(a, 512, w->pcm))) {
+  f->bits = a->bitsPerSample;
+  if (f->duration && d->length)
+    f->bitrate = d->length * 8000 / f->duration;
+  uint64_t goal = (uint64_t)d->target * f->rate / 1000;
+  if (goal && d->length && a->totalPCMFrameCount &&
+      goal < a->totalPCMFrameCount) {
+    if (drflac_seek_to_pcm_frame(a, goal))
+      frame = goal;
+    else {
+      drflac_close(a);
+      if (!stream_reposition(d, 0))
+        return false;
+      w->valid = w->cursor = 0;
+      // Sequential fallback for servers without Range.
+      uint32_t saved = d->target;
+      d->target = 0;
+      a = drflac_open(read_bytes, forward, tell, d, NULL);
+      d->target = saved;
+      if (!a)
+        return false;
+    }
+  }
+  bool played = false;
+  while ((n = f->bits > 16 ? drflac_read_pcm_frames_s32(a, 1024, w->wide)
+                           : drflac_read_pcm_frames_s16(a, 1024, w->pcm))) {
+    if (f->bits > 16)
+      for (unsigned i = 0; i < n * f->channels; i++)
+        w->pcm[i] = dsp_dither(w->wide[i]);
+    played = true;
     if (!emit(d, w->pcm, n, frame)) {
       ok = false;
       break;
@@ -86,7 +129,7 @@ static bool flac(session_t *d) {
     frame += n;
   }
   drflac_close(a);
-  return ok && frame;
+  return ok && played;
 }
 static uint32_t le(const uint8_t *p) {
   return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -132,8 +175,8 @@ static bool pcm_run(session_t *d) {
   format_info *f = &d->fmt;
   if (!d->offset && f->kind == WAVE && !wav_header(d))
     return false;
-  if (f->channels < 1 || f->channels > 2 || f->rate < 8000 || f->rate > 48000 ||
-      !f->bits || f->bits % 8 || f->bits > 32)
+  if (f->channels < 1 || f->channels > 2 || f->rate < 8000 ||
+      f->rate > 192000 || !f->bits || f->bits % 8 || f->bits > 32)
     return false;
   unsigned width = f->bits / 8, block = width * f->channels;
   f->bitrate = f->rate * block * 8;
@@ -154,9 +197,14 @@ static bool pcm_run(session_t *d) {
       break;
     for (unsigned i = 0; i < n * f->channels; i++) {
       uint8_t *p = w->data + i * width;
-      w->pcm[i] = f->kind == L16 ? (p[0] << 8) | p[1]
-                  : width == 1   ? ((int)p[0] - 128) * 256
-                                 : (p[width - 1] << 8) | p[width - 2];
+      w->pcm[i] = width >= 3
+                      ? dsp_dither((int32_t)((uint32_t)p[width - 1] << 24 |
+                                             (uint32_t)p[width - 2] << 16 |
+                                             (uint32_t)p[width - 3] << 8 |
+                                             (width == 4 ? p[0] : 0)))
+                  : f->kind == L16 ? (p[0] << 8) | p[1]
+                  : width == 1     ? ((int)p[0] - 128) * 256
+                                   : (p[width - 1] << 8) | p[width - 2];
     }
     if (!emit(d, w->pcm, n, frame))
       return false;
@@ -204,16 +252,16 @@ static bool mp3(session_t *d) {
 // The parser may consume only part of an ADTS frame or MP4 box. Preserve
 // the suffix even when the codec accepts zero bytes. Full window + no progress
 // is a bounded failure instead of a loop. Only one task touches the workspace.
-static bool aac_run(session_t *d, bool m4a) {
-  esp_audio_simple_dec_cfg_t cfg = {.dec_type =
-                                        m4a ? ESP_AUDIO_SIMPLE_DEC_TYPE_M4A
-                                            : ESP_AUDIO_SIMPLE_DEC_TYPE_AAC};
+static bool aac_run(session_t *d, bool m4a, indexed_audio *index,
+                    uint64_t frame) {
+  esp_audio_simple_dec_cfg_t cfg = {
+      .dec_type = m4a && !index ? ESP_AUDIO_SIMPLE_DEC_TYPE_M4A
+                                : ESP_AUDIO_SIMPLE_DEC_TYPE_AAC};
   esp_audio_simple_dec_handle_t h = NULL;
   if (esp_audio_simple_dec_open(&cfg, &h))
     return false;
   uint8_t *out = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   bool ok = out != NULL;
-  uint64_t frame = 0;
   d->fmt.kind = m4a ? M4A : AAC;
   while (ok) {
     size_t room = sizeof w->data - w->valid;
@@ -221,8 +269,13 @@ static bool aac_run(session_t *d, bool m4a) {
       ok = false;
       break;
     }
-    size_t ask = room < 8192 ? room : 8192;
-    size_t got = pull(d, w->data + w->valid, ask);
+    size_t ask = room < 4096 ? room : 4096;
+    size_t got = index ? indexed_read(index, w->data + w->valid, ask)
+                       : pull(d, w->data + w->valid, ask);
+    if (got == SIZE_MAX) {
+      ok = false;
+      break;
+    }
     w->valid += got;
     bool eof = got < ask;
     if (!w->valid)
@@ -308,10 +361,26 @@ bool decode(session_t *d) {
     if (w->valid < 12)
       return false;
   }
-  if (!memcmp(w->data + 4, "ftyp", 4))
-    return aac_run(d, true);
+  if (!memcmp(w->data + 4, "ftyp", 4)) {
+    uint64_t frame = 0;
+    indexed_audio *index = NULL;
+    if (d->target && d->length && !w->cursor) {
+      index = indexed_open(d, w->data, w->valid, &frame);
+      w->valid = 0;
+      if (!index && !stream_reposition(d, 0))
+        return false;
+    }
+    bool ok = aac_run(d, true, index, frame);
+    bool retry = !ok && index != NULL;
+    indexed_close(index);
+    if (retry && stream_reposition(d, 0)) {
+      w->valid = 0;
+      return aac_run(d, true, NULL, 0);
+    }
+    return ok;
+  }
   if (w->data[0] == 255 && (w->data[1] & 0xf6) == 0xf0)
-    return aac_run(d, false);
+    return aac_run(d, false, NULL, 0);
   if (!memcmp(w->data, "fLaC", 4))
     return flac(d);
   if (!memcmp(w->data, "RIFF", 4)) {

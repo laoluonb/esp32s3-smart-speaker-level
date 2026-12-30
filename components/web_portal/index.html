@@ -154,6 +154,7 @@ input[type=range]{flex:1;accent-color:var(--cyan);height:6px}
       <div class="grid3">
         <button class="btn" onclick="ctrl('next')">⏭ 下一首</button>
         <button class="btn" onclick="ctrl('stop')">⏹ 停止</button>
+        <button class="btn" id="route" onclick="ctrl('phones',+this.dataset.next)" data-next="1">切换到耳机</button>
         <button class="btn" id="btnMute" onclick="ctrl('mute')">🔇 静音</button>
       </div>
       <div class="vol-row">
@@ -330,6 +331,8 @@ async function poll(){
       const pct=p.duration_ms?Math.min(100,100*p.position_ms/p.duration_ms):0;
       $('plBar').style.width=pct.toFixed(1)+'%';
       $('btnPlay').textContent=(p.state===2||p.state===1)?'⏸ 暂停':'▶ 播放';
+      $('route').dataset.next=p.phones?'0':'1';
+      $('route').textContent=p.phones?'切换到扬声器':'切换到耳机';
       $('btnMute').textContent=p.mute?'🔊 取消静音':'🔇 静音';
       if(!volDrag){$('volSlider').value=p.volume; $('volTxt').textContent=p.mute?'静音':(p.volume+'%');}
     }

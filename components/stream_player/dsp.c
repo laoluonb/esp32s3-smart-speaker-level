@@ -16,6 +16,15 @@ void dsp_process(int16_t *pcm, unsigned frames, unsigned rate, unsigned session,
   static unsigned last, hz, fade_pos;
   static float b, a1, a2, z1, z2, env, rel_a;
   if (!speaker) {
+    if (hz || last != session || atomic_exchange(&s_fade_req, false))
+      fade_pos = 0;
+    last = session;
+    unsigned len = rate / 100;
+    for (unsigned j = 0; j < frames && fade_pos < len; j++, fade_pos++) {
+      pcm[2 * j] = (int32_t)pcm[2 * j] * (int32_t)fade_pos / (int32_t)len;
+      pcm[2 * j + 1] =
+          (int32_t)pcm[2 * j + 1] * (int32_t)fade_pos / (int32_t)len;
+    }
     hz = 0;
     return;
   }
@@ -69,4 +78,63 @@ void dsp_process(int16_t *pcm, unsigned frames, unsigned rate, unsigned session,
       out = -32768;
     pcm[0] = pcm[1] = (int16_t)out;
   }
+}
+// Signed full-scale 32-bit -> 16-bit with triangular dither (one LSB peak).
+static uint32_t noise(void) {
+  static uint32_t state = 0xf143b217;
+  state ^= state << 13;
+  state ^= state >> 17;
+  state ^= state << 5;
+  return state >> 16;
+}
+int16_t dsp_dither(int32_t sample) {
+  int32_t a = noise(), b = noise();
+  int32_t q = (sample >> 16) + (((sample & 65535) + 32768 + a - b) >> 16);
+  return q > 32767 ? 32767 : q < -32768 ? -32768 : q;
+}
+// Cascaded 2:1 decimators, each with an 8th-order Butterworth low-pass
+// at 0.8 x the new Nyquist. Keep both filter history and phase across blocks.
+typedef struct {
+  float b, a1, a2, z1[2], z2[2];
+} section;
+unsigned dsp_decimate(int16_t *pcm, unsigned frames, unsigned factor,
+                      unsigned session) {
+  static section filters[2][4];
+  static unsigned last, prev, phase[2];
+  if (last != session || prev != factor) {
+    last = session;
+    prev = factor;
+    float k = tanf(3.14159265f * .20f);
+    for (int m = 0; m < 2; m++) {
+      phase[m] = 0;
+      for (int i = 0; i < 4; i++) {
+        float d = 2.f * k * cosf((2 * i + 1) * 3.14159265f / 16.f);
+        float h = 1.f / (1.f + d + k * k);
+        filters[m][i] = (section){.b = k * k * h,
+                                  .a1 = 2.f * (k * k - 1.f) * h,
+                                  .a2 = (1.f - d + k * k) * h};
+      }
+    }
+  }
+  for (unsigned m = 0; factor > 1; m++, factor /= 2) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < frames; i++) {
+      for (int c = 0; c < 2; c++) {
+        float x = pcm[2 * i + c];
+        for (int j = 0; j < 4; j++) {
+          section *s = &filters[m][j];
+          float u = s->b * x, y = u + s->z1[c];
+          s->z1[c] = 2 * u - s->a1 * y + s->z2[c];
+          s->z2[c] = u - s->a2 * y;
+          x = y;
+        }
+        if (phase[m])
+          pcm[2 * n + c] = (int16_t)lroundf(fmaxf(-32768.f, fminf(32767.f, x)));
+      }
+      n += phase[m];
+      phase[m] ^= 1;
+    }
+    frames = n;
+  }
+  return frames;
 }

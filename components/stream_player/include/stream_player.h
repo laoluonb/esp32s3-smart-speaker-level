@@ -18,7 +18,7 @@ typedef struct {
   char title[192], artist[128], album[128], protocol[8];
   uint32_t duration_ms, position_ms, rate, bitrate, track;
   uint8_t volume;
-  bool mute;
+  bool mute, phones;
 } player_info_t;
 typedef struct {
   char uri[URL_CAP], meta[META_CAP];
@@ -32,6 +32,7 @@ esp_err_t stream_player_seek(uint32_t);
 esp_err_t stream_player_seek_rel(int32_t delta_ms);
 esp_err_t stream_player_volume(uint8_t);
 esp_err_t stream_player_mute(bool);
+void stream_player_phones(bool on);
 void stream_player_snapshot(player_info_t *);
 void player_media(player_info_t *, media_t *);
 

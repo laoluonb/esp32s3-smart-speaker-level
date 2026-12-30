@@ -3,7 +3,7 @@
 #include "esp_timer.h"
 #include "voice_prompts.h"
 #include <stdatomic.h>
-static int64_t ending;
+static int64_t ending, await_next_until;
 
 #include "audio_codec.h"
 #include "board_audio.h"
@@ -19,7 +19,8 @@ static int64_t ending;
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#define CAP (384 * 1024)
+#define CAP (1024 * 1024)
+#define CHUNK_SZ 16384
 #define LOCK() xSemaphoreTake(mu, portMAX_DELAY)
 #define UNLOCK() xSemaphoreGive(mu)
 static SemaphoreHandle_t mu;
@@ -34,72 +35,119 @@ void stream_player_watch_end(void) {
 static char *url;
 static uint8_t *ring, *chunk;
 static size_t head, used;
-static unsigned generation, ready;
-static bool active, eof, failed, audible, pa_on, is_ducked;
+static unsigned generation, ready, stat_underruns;
+static uint64_t stat_rx_bytes;
+static bool active, eof, failed, is_ducked;
+static atomic_bool audible, pa_on;
 static atomic_bool prompt_busy;
 static session_t feed;
 static format_info known;
-static esp_err_t safe_set_sample_rate(uint32_t rate) {
-  if (audio_bus_sample_rate() == rate)
-    return ESP_OK;
+static uint64_t range_offset;
+static bool range_read, no_range;
+// Byte budgets represent ~0.5s at startup, ~0.75s after a stall.
+static size_t budget(const session_t *d, bool refill) {
+  uint64_t bps = d->fmt.bitrate;
+  if (!bps && d->length && d->fmt.duration)
+    bps = d->length * 8000 / d->fmt.duration;
+  if (!bps && d->fmt.kind == L16)
+    bps = (uint64_t)d->fmt.rate * 16 * d->fmt.channels;
+  if (!bps)
+    bps = (d->fmt.kind == FLAC || d->fmt.rate > 48000) ? 2400000 : 128000;
+  size_t cap = refill ? 262144 : 131072;
+  uint64_t n = bps * (refill ? 750 : 500) / 8000;
+  return n < 4096 ? 4096 : n > cap ? cap : n;
+}
+// Only the output worker and a serialized spoken prompt can touch the codec.
+// No player state lock is held across hardware I/O, DMA drains or settling.
+static TaskHandle_t output_task;
+static SemaphoreHandle_t codec_gate;
+static uint32_t desired_rate = 16000;
+static unsigned requested, applied;
+static esp_err_t result;
+static void write_silence_ms(uint32_t, unsigned);
+static esp_err_t output(void) {
+  ++requested;
+  xTaskNotifyGive(output_task);
+  return ESP_OK;
+}
+static esp_err_t safe_set_sample_rate(uint32_t hz) {
+  desired_rate = hz;
+  return output();
+}
+static esp_err_t quiet(void) {
   if (audible) {
-    (void)audio_codec_mute(true);
+    ESP_RETURN_ON_ERROR(audio_codec_mute(true), "player", "ramp");
     audible = false;
-    vTaskDelay(pdMS_TO_TICKS(55));
+    audio_bus_reference(false);
+    vTaskDelay(pdMS_TO_TICKS(5 + 800000 / audio_bus_sample_rate()));
   }
-  if (pa_on) {
-    (void)board_audio_speaker_enable(false);
+  return ESP_OK;
+}
+static esp_err_t configure_output(uint32_t hz, bool play, bool phones,
+                                  uint8_t vol, bool duck, bool changed) {
+  bool switching = audio_bus_sample_rate() != hz;
+  if (!play || switching || changed)
+    ESP_RETURN_ON_ERROR(quiet(), "player", "mute");
+  if (pa_on && (phones || !play || switching)) {
+    ESP_RETURN_ON_ERROR(board_audio_speaker_enable(false), "player", "PA off");
     pa_on = false;
     vTaskDelay(pdMS_TO_TICKS(12));
   }
-  return audio_bus_set_sample_rate(rate);
+  if (switching)
+    ESP_RETURN_ON_ERROR(audio_bus_set_sample_rate(hz), "player", "clock");
+  audio_codec_duck(duck);
+  ESP_RETURN_ON_ERROR(audio_codec_set_output_volume(vol), "player", "volume");
+  if (play && !audible) {
+    // Wait out a complete ring of stale PCM even on same-rate reconnects.
+    vTaskDelay(pdMS_TO_TICKS(2 + 3072000 / hz));
+    if (!phones && !pa_on) {
+      ESP_RETURN_ON_ERROR(board_audio_speaker_enable(true), "player", "PA on");
+      pa_on = true;
+      vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    ESP_RETURN_ON_ERROR(audio_codec_mute(false), "player", "unmute");
+    audible = true;
+    audio_bus_reference(!phones);
+    dsp_fade_in();
+  }
+  return ESP_OK;
 }
-
-static esp_err_t output(void) {
-  bool want_unmute =
-      !ending && active && s.state == PLAYER_PLAYING && !s.mute && s.volume;
-  // Keep PA powered through brief mid-song buffering dips to avoid click/pop.
-  bool keep_pa = !ending && active &&
-                 (s.state == PLAYER_PLAYING || s.state == PLAYER_BUFFERING) &&
-                 !s.mute && s.volume;
-  esp_err_t e = ESP_OK;
-  if (!want_unmute && audible) {
-    e = audio_codec_mute(true);
-    audible = false;
-    if (!e && !keep_pa && pa_on)
-      vTaskDelay(pdMS_TO_TICKS(55));
-  }
-  if (!e && !keep_pa && pa_on) {
-    e = board_audio_speaker_enable(false);
-    if (!e)
-      pa_on = false;
-  }
-  if (!e)
-    e = audio_codec_set_output_volume(s.volume);
-  if (!e && want_unmute) {
-    if (!pa_on) {
-      e = audio_codec_mute(true);
-      if (!e)
-        e = board_audio_speaker_enable(true);
-      if (!e) {
-        pa_on = true;
-        vTaskDelay(pdMS_TO_TICKS(18));
-      }
+static void audio_control(void *arg) {
+  unsigned last = 0;
+  bool route = false;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    xSemaphoreTake(codec_gate, portMAX_DELAY);
+    LOCK();
+    unsigned rev = requested, id = generation;
+    bool play =
+        active && !ending && s.state == PLAYER_PLAYING && !s.mute && s.volume;
+    bool phones = s.phones, duck = is_ducked;
+    uint8_t volume = s.volume;
+    uint32_t hz = desired_rate;
+    UNLOCK();
+    esp_err_t e = configure_output(hz, play, phones, volume, duck,
+                                   last != id || route != phones);
+    if (e) {
+      audio_codec_mute(true);
+      board_audio_speaker_enable(false);
+      audible = pa_on = false;
+      audio_bus_reference(false);
     }
-    if (!e && !audible) {
-      e = audio_codec_mute(false);
-      if (!e)
-        audible = true;
-    }
+    last = id;
+    route = phones;
+    LOCK();
+    applied = rev;
+    result = e;
+    UNLOCK();
+    xSemaphoreGive(codec_gate);
   }
-  if (e) {
-    audio_codec_mute(true);
-    board_audio_speaker_enable(false);
-    audible = false;
-    pa_on = false;
-    ESP_LOGE("player", "codec output: %s", esp_err_to_name(e));
-  }
-  return e;
+}
+void stream_player_phones(bool on) {
+  LOCK();
+  s.phones = on;
+  output();
+  UNLOCK();
 }
 void player_media(player_info_t *p, media_t *m) {
   LOCK();
@@ -110,16 +158,19 @@ void player_media(player_info_t *p, media_t *m) {
 }
 void stream_player_snapshot(player_info_t *p) { player_media(p, NULL); }
 static void restart(bool run, player_state_t state, uint32_t pos) {
-  ending = 0;
+  ending = await_next_until = 0;
   ++generation;
+  range_read = no_range = false;
   ready = 0;
   active = run;
   eof = failed = false;
   used = head = 0;
+  stat_underruns = 0;
+  stat_rx_bytes = 0;
   s.state = state;
   s.position_ms = pos;
   output();
-  if (!run && !atomic_load(&prompt_busy))
+  if (!run)
     ESP_ERROR_CHECK_WITHOUT_ABORT(safe_set_sample_rate(16000));
 }
 // History includes the cursor. A new external selection truncates only the
@@ -135,13 +186,14 @@ static entry *at(unsigned i) { return history + (first + i) % HISTORY; }
 static void select_track(entry *e, bool start) {
   unsigned id = s.track + 1, end_event = s.end_event;
   uint8_t volume = s.volume;
-  bool mute = s.mute;
+  bool mute = s.mute, phones = s.phones;
   *media = e->m;
   s = e->info;
   s.track = id;
   s.end_event = end_event;
   s.volume = volume;
   s.mute = mute;
+  s.phones = phones;
   known = (format_info){0};
   restart(start,
           start         ? PLAYER_BUFFERING
@@ -180,6 +232,12 @@ esp_err_t player_queue(const media_t *m, const player_info_t *info) {
   LOCK();
   queued->m = *m;
   queued->info = *info;
+  // A controller may deliver its single look-ahead URI just after EOF.
+  if (*m->uri && (ending || (await_next_until &&
+                             esp_timer_get_time() < await_next_until))) {
+    append(&queued->m, &queued->info, true);
+    queued->m.uri[0] = 0;
+  }
   UNLOCK();
   return ESP_OK;
 }
@@ -205,6 +263,7 @@ static void advance(void) {
     restart(false, *media->uri ? PLAYER_STOPPED : PLAYER_IDLE,
             *media->uri ? s.duration_ms : 0);
     if (*media->uri) {
+      await_next_until = esp_timer_get_time() + 5000000;
       s.end_event++;
       if (end_listener)
         xTaskNotifyGive(end_listener);
@@ -260,8 +319,7 @@ esp_err_t stream_player_pause(void) {
     ending = 0;
     s.state = PLAYER_PAUSED;
     output();
-    if (!atomic_load(&prompt_busy))
-      ESP_ERROR_CHECK_WITHOUT_ABORT(safe_set_sample_rate(16000));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(safe_set_sample_rate(16000));
   }
   UNLOCK();
   return ok ? ESP_OK : ESP_ERR_INVALID_STATE;
@@ -346,6 +404,7 @@ static bool push(unsigned id, size_t len) {
       n = CAP - tail;
     memcpy(ring + tail, chunk + i, n);
     used += n;
+    stat_rx_bytes += n;
     i += n;
     UNLOCK();
     if (!n)
@@ -353,13 +412,50 @@ static bool push(unsigned id, size_t len) {
   }
   return true;
 }
+// The decoder keeps its codec state while a new HTTP generation replaces the
+// producer. Old requests cannot push data or report EOF into the new range.
+bool stream_reposition(session_t *d, uint64_t pos) {
+  LOCK();
+  if (d->id != generation || !active || !d->length || pos >= d->length ||
+      (no_range && pos)) {
+    UNLOCK();
+    return false;
+  }
+  d->id = ++generation;
+  range_read = true;
+  range_offset = pos;
+  head = used = ready = 0;
+  failed = eof = false;
+  UNLOCK();
+  for (;;) {
+    LOCK();
+    bool valid = d->id == generation && active;
+    bool done = ready == d->id;
+    bool exact = done && feed.offset == pos;
+    UNLOCK();
+    if (!valid || done)
+      return valid && exact;
+    vTaskDelay(2);
+  }
+}
 size_t pull(session_t *d, void *dst, size_t len) {
   size_t i = 0;
+  bool rebuffering = false;
   while (i < len) {
     LOCK();
     if (d->id != generation || !active) {
       UNLOCK();
       return 0;
+    }
+    bool end = eof && !used;
+    if (rebuffering) {
+      size_t target = budget(d, true);
+      if (!eof && used < target) {
+        UNLOCK();
+        vTaskDelay(10);
+        continue;
+      }
+      rebuffering = false;
     }
     size_t n = len - i;
     if (n > used)
@@ -373,23 +469,35 @@ size_t pull(session_t *d, void *dst, size_t len) {
       used -= n;
       i += n;
     }
-    bool end = eof && !used;
-    if (!n && !end && s.state == PLAYER_PLAYING) {
-      s.state = PLAYER_BUFFERING;
-      output();
+    end = eof && !used;
+    if (!n && !end) {
+      if (s.state == PLAYER_PLAYING) {
+        s.state = PLAYER_BUFFERING;
+        stat_underruns++;
+        output();
+        rebuffering = true;
+      }
     }
     UNLOCK();
     if (end)
       break;
     if (!n)
-      vTaskDelay(4);
+      vTaskDelay(5);
   }
   return i;
 }
 bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
   format_info *f = &d->fmt;
-  if (f->rate < 8000 || f->rate > 48000 || f->channels < 1 || f->channels > 2)
+  if (f->rate < 8000 || f->rate > 192000 || f->channels < 1 ||
+      f->channels > 2) {
+    ESP_LOGW("player", "unsupported stream: rate=%u ch=%u", (unsigned)f->rate,
+             (unsigned)f->channels);
     return false;
+  }
+  unsigned dec = 1;
+  while (f->rate / dec > 48000)
+    dec *= 2;
+  uint32_t hw_rate = f->rate / dec;
   uint64_t goal = (uint64_t)d->target * f->rate / 1000;
   if (frame + count <= goal) {
     if ((frame / 512) % 8 == 0)
@@ -413,8 +521,9 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
     UNLOCK();
     vTaskDelay(10);
   }
-  if (s.state != PLAYER_PLAYING || s.rate != f->rate) {
-    if (safe_set_sample_rate(f->rate)) {
+  if (s.state != PLAYER_PLAYING || s.rate != f->rate ||
+      desired_rate != hw_rate) {
+    if (safe_set_sample_rate(hw_rate)) {
       UNLOCK();
       return false;
     }
@@ -435,8 +544,9 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
       UNLOCK();
       return false;
     }
-    ESP_LOGI("player", "%s %u Hz %u ch, decoder stack free %u", s.protocol,
-             (unsigned)s.rate, (unsigned)f->channels,
+    ESP_LOGI("player", "%s %u Hz (hw %u Hz, %ux) %u ch, decoder stack free %u",
+             s.protocol, (unsigned)s.rate, (unsigned)hw_rate, dec,
+             (unsigned)f->channels,
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
   }
   UNLOCK();
@@ -445,12 +555,56 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
       int16_t v = pcm[i];
       pcm[2 * i] = pcm[2 * i + 1] = v;
     }
-#ifdef CONFIG_SPEAKER_DSP
-  dsp_process(pcm, count, f->rate, d->id, true);
-#endif
+  unsigned out_count = dsp_decimate(pcm, count, dec, d->id);
+  static int64_t stat_t0;
+  static uint64_t stat_rx0;
+  static unsigned stat_gen;
+  static int stat_peak;
+  for (unsigned i = 0; i < out_count; i++) {
+    int v = pcm[2 * i];
+    if (v < 0)
+      v = -v;
+    if (v > stat_peak)
+      stat_peak = v;
+  }
+  int64_t now_us = esp_timer_get_time();
+  if (stat_gen != d->id) {
+    stat_gen = d->id;
+    stat_t0 = now_us;
+    stat_rx0 = 0;
+    stat_peak = 0;
+  } else if (now_us - stat_t0 >= 3000000) {
+    LOCK();
+    size_t ring_k = used / 1024;
+    uint64_t rx_now = stat_rx_bytes;
+    unsigned ur = stat_underruns;
+    uint32_t pos = s.position_ms;
+    bool aud = audible, pa = pa_on;
+    uint8_t vol = s.volume;
+    UNLOCK();
+    uint32_t dt_ms = (uint32_t)((now_us - stat_t0) / 1000);
+    uint32_t kbps =
+        dt_ms ? (uint32_t)(((rx_now - stat_rx0) * 1000) / dt_ms / 1024) : 0;
+    ESP_LOGI("player",
+             "[stat] pos=%ums %u->%uHz ring=%uK/%uK rx=%uKB/s peak=%d ur=%u "
+             "vol=%u aud=%d pa=%d",
+             (unsigned)pos, (unsigned)f->rate, (unsigned)hw_rate,
+             (unsigned)ring_k, (unsigned)(CAP / 1024), (unsigned)kbps,
+             stat_peak, ur, (unsigned)vol, (int)aud, (int)pa);
+    ESP_LOGI("player", "internal free=%u min=%u max_block=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL |
+                                               MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL |
+                                                       MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL |
+                                                        MALLOC_CAP_8BIT));
+    stat_t0 = now_us;
+    stat_rx0 = rx_now;
+    stat_peak = 0;
+  }
   // Never wait on DMA under the player lock. Recheck session after each
   // wait, including pause/resume during a large FLAC frame.
-  for (unsigned sent = 0; sent < count;) {
+  for (unsigned sent = 0; sent < out_count;) {
     LOCK();
     if (generation != d->id) {
       UNLOCK();
@@ -463,7 +617,7 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
       continue;
     }
     if (s.state == PLAYER_BUFFERING) {
-      if (safe_set_sample_rate(f->rate)) {
+      if (safe_set_sample_rate(hw_rate)) {
         UNLOCK();
         return false;
       }
@@ -474,9 +628,23 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
         return false;
       }
     }
-    size_t written = 0, n = count - sent > 512 ? 512 : count - sent;
+    if (applied != requested) {
+      UNLOCK();
+      vTaskDelay(2);
+      continue;
+    }
+    if (result) {
+      UNLOCK();
+      return false;
+    }
+    bool speaker = !s.phones;
+#ifndef CONFIG_SPEAKER_DSP
+    speaker = false;
+#endif
+    size_t written = 0, n = out_count - sent > 512 ? 512 : out_count - sent;
     audio_bus_begin_write();
     UNLOCK();
+    dsp_process(pcm + 2 * sent, n, hw_rate, d->id, speaker);
     esp_err_t e = audio_bus_finish_write(pcm + 2 * sent, n * 4, &written, 200);
     if (e || written != n * 4)
       return false;
@@ -509,8 +677,8 @@ static esp_err_t header(esp_http_client_event_t *ev) {
 static bool attempt(session_t *d, uint64_t *cursor, bool *started) {
   headers_t h = {0};
   esp_http_client_config_t cfg = {.url = url,
-                                  .timeout_ms = 4200,
-                                  .buffer_size = 12288,
+                                  .timeout_ms = 9000,
+                                  .buffer_size = 32768,
                                   .buffer_size_tx = 10240,
                                   .crt_bundle_attach = esp_crt_bundle_attach,
                                   .event_handler = header,
@@ -554,6 +722,12 @@ static bool attempt(session_t *d, uint64_t *cursor, bool *started) {
       break;
     if (status == 200)
       start = 0;
+    if (d->range_read && !*started && !start && *cursor) {
+      LOCK();
+      if (generation == d->id)
+        no_range = true;
+      UNLOCK();
+    }
     if (!*started) {
       d->offset = start;
       *cursor = start;
@@ -579,7 +753,12 @@ static bool attempt(session_t *d, uint64_t *cursor, bool *started) {
     }
     uint64_t received = start;
     while (current(d->id)) {
-      int n = esp_http_client_read(c, (char *)chunk, 4096);
+      int ask = received - start < 16384 ||
+                        (d->fmt.duration && d->length &&
+                         d->length * 8000 / d->fmt.duration <= 192000)
+                    ? 4096
+                    : CHUNK_SZ;
+      int n = esp_http_client_read(c, (char *)chunk, ask);
       if (n <= 0) {
         good = n == 0 && received == *cursor &&
                (d->length ? received == d->length
@@ -646,6 +825,11 @@ static void network(void *arg) {
     strcpy(url, media->uri);
     session_t d = {.id = seen, .target = s.position_ms, .fmt = known};
     d.fmt.duration = s.duration_ms;
+    if (range_read) {
+      d.range_read = true;
+      d.offset = range_offset;
+      d.target = 0;
+    }
     UNLOCK();
     format_info *f = &d.fmt;
     if (d.target && f->kind == MP3 && f->duration && f->bytes)
@@ -676,13 +860,18 @@ static void consumer(void *arg) {
         s.position_ms = s.duration_ms;
       if (dt >= 1400000) {
         restart(false, PLAYER_STOPPED, s.duration_ms);
+        await_next_until = esp_timer_get_time() + 5000000;
         ++s.end_event;
         if (end_listener)
           xTaskNotifyGive(end_listener);
       }
     }
+    size_t initial = budget(&feed, false);
+    if (used >= 4 && (!memcmp(ring, "fLaC", 4) || !memcmp(ring, "RIFF", 4)) &&
+        !feed.fmt.duration)
+      initial = 131072;
     if (!active || ready != generation || s.state == PLAYER_PAUSED ||
-        (!eof && used < 24576)) {
+        (!eof && used < initial)) {
       UNLOCK();
       vTaskDelay(10);
       continue;
@@ -690,9 +879,13 @@ static void consumer(void *arg) {
     session_t d = feed;
     UNLOCK();
     bool ok = decode(&d);
-    if (ok)
-      vTaskDelay(
-          pdMS_TO_TICKS(8 * 512 * 1000 / (d.fmt.rate ? d.fmt.rate : 16000)));
+    if (ok && current(d.id)) {
+      uint32_t dr = d.fmt.rate ? d.fmt.rate : 16000;
+      while (dr > 48000)
+        dr /= 2;
+      for (unsigned ms = 0; ms < 6 * 512 * 1000 / dr && current(d.id); ms += 5)
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
     LOCK();
     if (d.id == generation) {
       ESP_LOGI("player", "end at %u ms, ok=%d stack=%u",
@@ -700,9 +893,10 @@ static void consumer(void *arg) {
                (unsigned)uxTaskGetStackHighWaterMark(NULL));
       if (ok && !failed && !s.duration_ms && s.position_ms)
         s.duration_ms = s.position_ms;
-      if (ok && !failed)
+      if (ok && !failed) {
+        ESP_LOGI("player", "EOF: next=%d", following() != NULL);
         advance();
-      else
+      } else
         restart(false, PLAYER_ERROR, 0);
     }
     UNLOCK();
@@ -720,17 +914,26 @@ esp_err_t stream_player_init(void) {
   ring = ext(CAP);
   media = ext(sizeof *media);
   url = ext(URL_CAP);
-  chunk = ext(4096);
+  chunk = ext(CHUNK_SZ);
   if (!mu || !ring || !media || !url || !chunk || !decoder_init())
     return ESP_ERR_NO_MEM;
   s.volume = CONFIG_SPEAKER_VOLUME;
   ESP_RETURN_ON_ERROR(audio_bus_init(16000), "player", "i2s");
   ESP_RETURN_ON_ERROR(audio_codec_init(true, true), "player", "codec");
-  ESP_RETURN_ON_ERROR(output(), "player", "volume");
-  if (xTaskCreatePinnedToCoreWithCaps(network, "fetch", 8192, NULL, 6, NULL, 0,
+  codec_gate = xSemaphoreCreateMutex();
+  if (!codec_gate ||
+      xTaskCreatePinnedToCoreWithCaps(
+          audio_control, "codec_ctl", 4096, NULL, 9, &output_task, 0,
+          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+    return ESP_ERR_NO_MEM;
+  LOCK();
+  output();
+  UNLOCK();
+  if (xTaskCreatePinnedToCoreWithCaps(network, "fetch", 8192, NULL, 7, NULL, 0,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
           pdPASS ||
-      xTaskCreatePinnedToCore(consumer, "decode", 16384, NULL, 8, NULL, 1) !=
+      xTaskCreatePinnedToCoreWithCaps(consumer, "decode", 20480, NULL, 8, NULL,
+                                      1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
           pdPASS)
     return ESP_ERR_NO_MEM;
   return ESP_OK;
@@ -739,9 +942,6 @@ esp_err_t stream_player_init(void) {
 void stream_player_duck(bool on) {
   LOCK();
   is_ducked = on;
-  audio_codec_duck(on);
-  // Applied smoothly inside prompt_begin/prompt_end while DAC is soft-muted,
-  // avoiding abrupt +/-18 dB step pops mid-waveform.
   UNLOCK();
 }
 
@@ -772,8 +972,8 @@ static void write_tone_seg(uint32_t rate, float freq_hz, unsigned dur_ms,
   if (fade_out < 1)
     fade_out = 1;
   double phase = 0.0;
-  double step = freq_hz > 0.0f ? (6.28318530718 * (double)freq_hz / (double)rate)
-                               : 0.0;
+  double step =
+      freq_hz > 0.0f ? (6.28318530718 * (double)freq_hz / (double)rate) : 0.0;
   uint32_t done = 0;
   while (done < total) {
     uint32_t n = total - done;
@@ -888,8 +1088,7 @@ static void write_adpcm_clip(const voice_prompt_clip_t *clip, uint32_t rate) {
   voice_cond_t cond = {.total = clip->sample_count, .fade_n = fade_n};
 
   int16_t s0 = decode_clean_sample(&dec, &cond, 0);
-  int16_t s1 =
-      clip->sample_count > 1 ? decode_clean_sample(&dec, &cond, 1) : 0;
+  int16_t s1 = clip->sample_count > 1 ? decode_clean_sample(&dec, &cond, 1) : 0;
   uint32_t src_idx = 0;
   uint32_t out_rate = rate ? rate : VOICE_PROMPT_SAMPLE_RATE;
   // 16.16 fixed-point phase step from 16 kHz source to current I2S rate.
@@ -900,7 +1099,8 @@ static void write_adpcm_clip(const voice_prompt_clip_t *clip, uint32_t rate) {
   // Gentle post-interpolation smoothing when upsampling 16 kHz -> 44.1/48 kHz
   float post_lp = 0.f;
   const bool do_post = (out_rate > 24000);
-  const float post_a = do_post ? (1.f - expf(-6.2831853f * 6000.f / (float)out_rate)) : 1.f;
+  const float post_a =
+      do_post ? (1.f - expf(-6.2831853f * 6000.f / (float)out_rate)) : 1.f;
   uint64_t phase = 0;
   int16_t buf[256 * 2];
   unsigned filled = 0;
@@ -941,69 +1141,26 @@ static void write_adpcm_clip(const voice_prompt_clip_t *clip, uint32_t rate) {
 }
 
 static void prompt_begin(uint32_t *out_rate) {
+  xSemaphoreTake(codec_gate, portMAX_DELAY);
+  LOCK();
   atomic_store(&prompt_busy, true);
-  LOCK();
-  uint32_t rate = audio_bus_sample_rate();
-  uint8_t prompt_vol = s.volume < 55 ? 55 : s.volume;
-  bool was_audible = audible;
-  // Soft-mute DAC BEFORE changing gain/ducking so mid-waveform music in DMA
-  // never jumps suddenly by +18 dB and pops!
-  if (was_audible) {
-    (void)audio_codec_mute(true);
-    audible = false;
-  }
+  uint8_t vol = s.volume < 55 ? 55 : s.volume;
+  bool phones = s.phones;
   UNLOCK();
-
-  if (was_audible) {
-    // Let ES8388 soft-ramp reach 0V and flush residual music out of DMA ring.
-    vTaskDelay(pdMS_TO_TICKS(rate <= 24000 ? 55 : 28));
-    write_silence_ms(rate, rate <= 24000 ? 45 : 35);
-  }
-
-  LOCK();
-  audio_codec_duck(false);
-  (void)audio_codec_set_output_volume(prompt_vol);
-  if (!pa_on) {
-    (void)audio_codec_mute(true);
-    if (board_audio_speaker_enable(true) == ESP_OK)
-      pa_on = true;
-    vTaskDelay(pdMS_TO_TICKS(18));
-  }
-  (void)audio_codec_mute(false);
-  audible = true;
-  UNLOCK();
-
-  // Stream clean zeros while ES8388 soft-ramp opens (48 ms @ 16k, 17 ms @ 44.1k)
-  write_silence_ms(rate, rate <= 24000 ? 56 : 26);
-  *out_rate = rate;
+  uint32_t hz = audio_bus_sample_rate();
+  ESP_ERROR_CHECK_WITHOUT_ABORT(
+      configure_output(hz, true, phones, vol, false, true));
+  write_silence_ms(hz, 5 + 800000 / hz);
+  *out_rate = hz;
 }
-
 static void prompt_end(uint32_t rate) {
-  // Flush entire I2S DMA ring so the final syllable finishes completely.
-  write_silence_ms(rate, rate <= 24000 ? 200 : 110);
-
+  write_silence_ms(rate, 10 + 3072000 / rate);
+  ESP_ERROR_CHECK_WITHOUT_ABORT(quiet());
   LOCK();
-  // Soft-mute DAC BEFORE restoring music volume/ducking or changing clocks!
-  if (audible) {
-    (void)audio_codec_mute(true);
-    audible = false;
-  }
-  UNLOCK();
-  vTaskDelay(pdMS_TO_TICKS(rate <= 24000 ? 55 : 28));
-
-  LOCK();
-  audio_codec_duck(is_ducked);
-  (void)audio_codec_set_output_volume(s.volume);
-  dsp_fade_in();
-  (void)output();
-  // Only return I2S clock to 16 kHz when playback is truly inactive/paused,
-  // NEVER while a track is actively buffering/playing!
-  if (!active || s.state == PLAYER_PAUSED || s.state == PLAYER_STOPPED ||
-      s.state == PLAYER_IDLE) {
-    ESP_ERROR_CHECK_WITHOUT_ABORT(safe_set_sample_rate(16000));
-  }
   atomic_store(&prompt_busy, false);
+  output();
   UNLOCK();
+  xSemaphoreGive(codec_gate);
 }
 
 static void speak_number_tenths(int tenths, uint32_t rate) {

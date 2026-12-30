@@ -86,6 +86,7 @@ static int dispatch(int i, const char *action, char *body, char **reply) {
                                      strncasecmp(m->uri, "https://", 8))))
       return 714;
     metadata(m->meta, &p);
+    ESP_LOGI("dmr","%s present=%d",action,!!*m->uri);
     if (enqueue)
       return player_queue(m, &p) ? 501 : 0;
     return stream_player_set_uri(m, &p) ? 501 : 0;
@@ -276,6 +277,7 @@ esp_err_t dmr_start(void) {
   cfg.core_id = 0;
   cfg.task_priority = 5;
   cfg.stack_size = 10240;
+  cfg.task_caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
   cfg.server_port = 8080;
   cfg.max_uri_handlers = 16;
   cfg.lru_purge_enable = true;
