@@ -1,0 +1,52 @@
+menu "S3 DLNA speaker"
+config SPEAKER_SSID
+    string "Wi-Fi SSID"
+    default "YOUR_WIFI_SSID"
+config SPEAKER_PASSWORD
+    string "Wi-Fi password"
+    default "YOUR_WIFI_PASSWORD"
+config SPEAKER_NAME
+    string "Renderer name"
+    default "ESP32-S3 智能音箱"
+config SPEAKER_SPI_MHZ
+    int "SPI LCD clock (MHz)"
+    range 10 40
+    default 20
+config SPEAKER_VOLUME
+    int "Volume at boot"
+    range 0 100
+    default 60
+config SPEAKER_MAX_GAIN
+    hex "ES8388 analog maximum (0x1e = 0 dB; 0x21 = +4.5 dB)"
+    range 0x1e 0x21
+    default 0x1e
+config SPEAKER_LYRICS
+    bool "Enable asynchronous synchronized lyrics"
+    default y
+config SPEAKER_LRC_BASE
+    string "Lyrics HTTP/HTTPS API base without trailing slash"
+    default "https://lrclib.net/api"
+config SPEAKER_PA_TRIM
+    int "Power amplifier attenuation (1.5 dB steps)"
+    range 0 12
+    default 0
+config SPEAKER_DSP
+    bool "Small speaker: mono, 160 Hz high pass and soft limiter"
+    default y
+config SPEAKER_MIC_GAIN
+    int "Microphone PGA gain (3 dB steps)"
+    range 0 8
+    default 8
+config SPEAKER_MIC_BOOST
+    int "Maximum adaptive microphone boost (linear)"
+    range 1 32
+    default 3
+config SPEAKER_WAKE_THRESHOLD
+    int "WakeNet detection threshold (%)"
+    range 40 95
+    default 63
+config SPEAKER_CMD_THRESHOLD
+    int "MultiNet command detection threshold (%)"
+    range 15 80
+    default 32
+endmenu

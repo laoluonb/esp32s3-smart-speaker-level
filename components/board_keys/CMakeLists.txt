@@ -1,0 +1,1 @@
+idf_component_register(SRCS board_keys.c INCLUDE_DIRS include REQUIRES board_xl9555 ui_player stream_player esp_timer esp_driver_gpio)

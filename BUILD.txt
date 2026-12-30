@@ -1,0 +1,39 @@
+ESP32-S3 Smart Speaker & 3-Skin Voice Spirit Level | ATK-DNESP32S3 V1.4 | ESP32-S3
+16 MiB Flash / 8 MiB Octal PSRAM / 240 MHz | Bluetooth disabled | ESP-IDF 5.4.5 / 5.5.x compatible
+
+Build Outputs (Sanitized Public Release, ESP-IDF 5.4.5):
+- Bootloader:      20,976 B @ 0x0
+- Partition Table:  3,072 B @ 0x8000
+- App (s3_dmr.bin): 3,152,800 B @ 0x10000 (factory 4 MiB; ~25% free)
+- SR Models:       3,994,805 B @ 0x410000 (model 8 MiB; ~52.4% free)
+
+Wi-Fi Provisioning & Web Control Portal (Port 80):
+- NVS-backed Wi-Fi credentials; unprovisioned boot (or 15s STA timeout) starts SoftAP "ESP32-S3-Setup" @ 192.168.4.1
+- Captive Portal DNS (UDP:53) + Port 80 HTTP server (ctrl_port 32769, distinct from DLNA DMR :8080)
+- Dual provisioning modes: ESP32 active 2.4 GHz Wi-Fi scan list OR manual SSID/password input
+- Live Web remote control: Music playback, ±15s seek, stepless volume slider, page/backlight/help, Spirit Level zeroing/lock/skins/tolerance/spoken angle
+
+ESP-SR 2.6.2 Configuration:
+- Wake word:  wn9_xiaoaitongxue ("小爱同学"), threshold 0.630, DET_MODE_90, voiced_frames >= 4
+- MultiNet:   mn6_cn (quantized), 22 command IDs / 61 Chinese phrases, threshold 0.320
+- AFE:        Single-mic M low-cost mode, differential (L-R)/2 RX, PGA 24 dB (gain=8), AGC cap 3x
+- Voice TTS:  42 Chinese prompts (Microsoft Yaoyao, 16 kHz IMA-ADPCM, 270.1 KiB in Flash .rodata, 0 B RAM)
+
+Audio & Anti-Pop Chain:
+- ES8388 max analog gain 0x1e (0 dB), PA_TRIM=0, DAC soft-mute ramp (48 ms @ 16 kHz) + 55 ms PA settle
+- I2S0 DMA: 8 x 512 stereo 16-bit frames; deferred ducking + 8 ms resume fade-in + 220 Hz 2nd-order HPF + soft limiter
+- AFE mic feeding paused during spoken TTS prompts to prevent self-echo and ringbuffer overflow
+
+UI & Spirit Level:
+- Runtime 4-way QMA6100P auto-rotation (0/1/2/3, 450 ms debounce, flat-desk lock |az| > 0.65 g)
+- Dedicated 240x320 Portrait & 320x240 Landscape layouts for Home, Music, 3 Spirit Level skins, and 2-tab Help modal
+- Top-left Home displays setup IP 192.168.4.1 when unprovisioned and STA IP when connected
+- Music page: ±1% single-press volume, 1% stepless long-press volume, topmost non-overlapping Volume OSD over scrolling lyrics
+- Spirit Level F1*-F10*: 3 skins (Fighter HUD / Glass Water Globe / Cyber Star Orbit), NVS zero calibration,
+  NVS 3-tier tolerance (+/-0.5, +/-1.0, +/-2.0 deg), auto "已水平" voice alert with hysteresis, spoken 0.1 deg readout
+
+Flash Map (prebuilt/flash_args):
+- 0x0      bootloader/bootloader.bin
+- 0x8000   partition_table/partition-table.bin
+- 0x10000  s3_dmr.bin
+- 0x410000 srmodels/srmodels.bin

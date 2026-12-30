@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>ESP32-S3 智能音箱 · 网页配网与遥控</title>
+<style>
+:root{--bg:#08101c;--card:#101c2e;--card2:#15253d;--line:#1f3554;--fg:#f1f6ff;--mut:#8ba3c4;--cyan:#28d7f5;--green:#2fe69b;--amber:#ffb84d;--red:#ff6370}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:radial-gradient(circle at top,#10233d 0%,var(--bg) 55%);color:var(--fg);min-height:100vh;padding:14px 12px 32px}
+.wrap{max-width:520px;margin:0 auto}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
+.brand h1{font-size:18px;font-weight:700;letter-spacing:.3px}
+.brand small{color:var(--mut);font-size:12px}
+.badge{padding:5px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);background:rgba(16,28,46,.9);white-space:nowrap}
+.badge.ok{color:var(--green);border-color:rgba(47,230,155,.45)}
+.badge.ap{color:var(--amber);border-color:rgba(255,184,77,.45)}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;background:var(--card);padding:5px;border-radius:14px;border:1px solid var(--line);margin-bottom:14px}
+.tab{border:0;background:transparent;color:var(--mut);padding:10px;border-radius:10px;font-size:14px;font-weight:600;cursor:pointer;transition:.18s}
+.tab.active{background:linear-gradient(135deg,#133658,#0d2540);color:var(--cyan);box-shadow:0 2px 10px rgba(40,215,245,.15)}
+.pane{display:none}.pane.active{display:block}
+.card{background:rgba(16,28,46,.92);border:1px solid var(--line);border-radius:16px;padding:15px;margin-bottom:12px;box-shadow:0 8px 24px rgba(0,0,0,.28)}
+.ctitle{font-size:14px;font-weight:700;color:var(--cyan);margin-bottom:10px;display:flex;align-items:center;justify-content:space-between}
+.sub{font-size:12px;color:var(--mut);font-weight:400}
+.btn{border:1px solid var(--line);background:var(--card2);color:var(--fg);padding:10px 13px;border-radius:11px;font-size:13px;font-weight:600;cursor:pointer;transition:.15s;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn:active{transform:scale(.97);opacity:.88}
+.btn.pri{background:linear-gradient(135deg,#0f7da8,#17a9c8);border-color:rgba(40,215,245,.5);color:#fff}
+.btn.ok{background:linear-gradient(135deg,#117a54,#1ca873);border-color:rgba(47,230,155,.5);color:#fff}
+.btn.warn{background:rgba(255,99,112,.14);border-color:rgba(255,99,112,.45);color:#ff8a94}
+.btn.full{width:100%}
+.btn.active-pg{border-color:var(--cyan);color:var(--cyan);background:rgba(40,215,245,.13)}
+.list{max-height:240px;overflow-y:auto;margin-top:10px;display:flex;flex-direction:column;gap:7px}
+.net{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:11px;background:#0c1726;border:1px solid var(--line);cursor:pointer;transition:.15s}
+.net:hover,.net.sel{border-color:var(--cyan);background:#12253d}
+.net-name{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:65%}
+.net-meta{font-size:12px;color:var(--mut);display:flex;align-items:center;gap:8px;white-space:nowrap}
+.sig{color:var(--green);font-weight:700}
+.field{margin-bottom:10px}
+.field label{display:block;font-size:12px;color:var(--mut);margin-bottom:5px}
+.inp-row{position:relative;display:flex;align-items:center}
+input[type=text],input[type=password]{width:100%;padding:11px 12px;border-radius:11px;border:1px solid var(--line);background:#0a1422;color:var(--fg);font-size:14px;outline:none}
+input:focus{border-color:var(--cyan)}
+.eye{position:absolute;right:10px;background:none;border:0;color:var(--mut);font-size:13px;cursor:pointer;padding:4px}
+.msg{margin-top:10px;padding:10px 12px;border-radius:11px;font-size:13px;line-height:1.5;display:none}
+.msg.show{display:block}
+.msg.info{background:rgba(40,215,245,.12);border:1px solid rgba(40,215,245,.35);color:#bfefff}
+.msg.ok{background:rgba(47,230,155,.14);border:1px solid rgba(47,230,155,.4);color:#b7ffdf}
+.msg.err{background:rgba(255,99,112,.14);border:1px solid rgba(255,99,112,.4);color:#ffb6bc}
+.msg a{color:var(--cyan);font-weight:700}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.track{font-size:15px;font-weight:700;margin-bottom:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.artist{font-size:12px;color:var(--mut);margin-bottom:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pbar{height:6px;background:#1a2d47;border-radius:99px;overflow:hidden;margin-bottom:5px}
+.pbar>i{display:block;height:100%;background:linear-gradient(90deg,var(--cyan),var(--green));width:0%;transition:.3s}
+.ptime{display:flex;justify-content:space-between;font-size:11px;color:var(--mut);margin-bottom:12px}
+.vol-row{display:flex;align-items:center;gap:10px;margin-top:12px}
+input[type=range]{flex:1;accent-color:var(--cyan);height:6px}
+.angles{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
+.abox{background:#0b1625;border:1px solid var(--line);border-radius:12px;padding:10px;text-align:center}
+.abox .k{font-size:11px;color:var(--mut)}
+.abox .v{font-size:24px;font-weight:800;font-variant-numeric:tabular-nums;margin-top:2px}
+.lvl-ok{color:var(--green)}.lvl-tilt{color:var(--amber)}
+.kv{display:flex;justify-content:space-between;font-size:12px;color:var(--mut);padding:4px 0;border-bottom:1px dashed rgba(31,53,84,.6)}
+.kv:last-child{border-bottom:0}.kv b{color:var(--fg)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div class="brand">
+      <h1>ESP32-S3 智能音箱终端</h1>
+      <small id="subInfo">正在读取设备状态...</small>
+    </div>
+    <span id="wifiBadge" class="badge ap">未配网</span>
+  </div>
+
+  <div class="tabs">
+    <button id="tWifi" class="tab active" onclick="switchTab('wifi')">Wi-Fi 配网</button>
+    <button id="tCtrl" class="tab" onclick="switchTab('ctrl')">网页遥控</button>
+  </div>
+
+  <!-- TAB 1: Wi-Fi 配网 -->
+  <div id="pWifi" class="pane active">
+    <div class="card">
+      <div class="ctitle">
+        <span>方式一：扫描周围 Wi-Fi 选网</span>
+        <span class="sub">仅支持 2.4 GHz</span>
+      </div>
+      <button id="btnScan" class="btn pri full" onclick="scanWifi()">🔍 扫描附近 Wi-Fi 网络</button>
+      <div id="scanList" class="list"></div>
+    </div>
+
+    <div class="card">
+      <div class="ctitle">
+        <span>方式二：手动填写 Wi-Fi 名称与密码</span>
+        <span class="sub">支持隐藏热点</span>
+      </div>
+      <div class="field">
+        <label for="ssid">Wi-Fi 名称 (SSID)</label>
+        <input id="ssid" type="text" maxlength="32" placeholder="点击上方列表选择，或直接输入 Wi-Fi 名称" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="pass">Wi-Fi 密码（开放网络可留空）</label>
+        <div class="inp-row">
+          <input id="pass" type="password" maxlength="64" placeholder="请输入 Wi-Fi 密码" autocomplete="off">
+          <button type="button" class="eye" onclick="togglePass()">显示</button>
+        </div>
+      </div>
+      <button id="btnConn" class="btn ok full" onclick="connectWifi()">保存并连接 Wi-Fi</button>
+      <div id="wifiMsg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <div class="ctitle"><span>当前网络信息</span></div>
+      <div class="kv"><span>连接状态</span><b id="kvState">--</b></div>
+      <div class="kv"><span>目标 SSID</span><b id="kvSsid">--</b></div>
+      <div class="kv"><span>局域网 IP (DLNA / 网页)</span><b id="kvStaIp">--</b></div>
+      <div class="kv"><span>配网热点 / IP</span><b id="kvApIp">ESP32-S3-Setup / 192.168.4.1</b></div>
+      <div style="margin-top:10px">
+        <button class="btn warn full" onclick="resetWifi()">清除已保存 Wi-Fi 并重新进入配网模式</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 2: 网页遥控 -->
+  <div id="pCtrl" class="pane">
+    <div class="card">
+      <div class="ctitle"><span>页面切换与屏幕</span><span class="sub" id="blStat">背光：开</span></div>
+      <div class="grid3" style="margin-bottom:8px">
+        <button id="pg0" class="btn" onclick="ctrl('page',0)">🏠 主页</button>
+        <button id="pg1" class="btn" onclick="ctrl('page',1)">🎵 音乐</button>
+        <button id="pg2" class="btn" onclick="ctrl('page',2)">📐 水平仪</button>
+      </div>
+      <div class="grid2">
+        <button class="btn" onclick="ctrl('backlight')">💡 开关背光</button>
+        <button class="btn" onclick="ctrl('help')">❓ 屏幕帮助卡</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="ctitle"><span>DLNA 音乐播放控制</span><span class="sub" id="plState">待机</span></div>
+      <div class="track" id="plTitle">暂无播放曲目</div>
+      <div class="artist" id="plArtist">使用手机音乐 App 投屏到本机即可播放</div>
+      <div class="pbar"><i id="plBar"></i></div>
+      <div class="ptime"><span id="plPos">00:00</span><span id="plFmt">DLNA</span><span id="plDur">--:--</span></div>
+      <div class="grid4" style="margin-bottom:8px">
+        <button class="btn" onclick="ctrl('prev')">⏮ 上首</button>
+        <button class="btn" onclick="ctrl('seek_rel',-15000)">⏪ -15s</button>
+        <button class="btn pri" id="btnPlay" onclick="ctrl('toggle_play')">▶ 播放</button>
+        <button class="btn" onclick="ctrl('seek_rel',15000)">⏩ +15s</button>
+      </div>
+      <div class="grid3">
+        <button class="btn" onclick="ctrl('next')">⏭ 下一首</button>
+        <button class="btn" onclick="ctrl('stop')">⏹ 停止</button>
+        <button class="btn" id="btnMute" onclick="ctrl('mute')">🔇 静音</button>
+      </div>
+      <div class="vol-row">
+        <span style="font-size:13px;min-width:60px">音量 <b id="volTxt">60%</b></span>
+        <input id="volSlider" type="range" min="0" max="100" value="60" oninput="onVolInput(this.value)" onchange="sendVol(this.value)">
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="ctitle"><span>三皮肤语音水平仪</span><span class="sub" id="lvlBadge">容差 ±1.0°</span></div>
+      <div class="angles">
+        <div class="abox"><div class="k">X 轴横滚 (Roll)</div><div class="v" id="angX">0.0°</div></div>
+        <div class="abox"><div class="k">Y 轴俯仰 (Pitch)</div><div class="v" id="angY">0.0°</div></div>
+      </div>
+      <div class="grid3" style="margin-bottom:8px">
+        <button class="btn ok" onclick="ctrl('calibrate',0)">🎯 一键校零</button>
+        <button class="btn" onclick="ctrl('calibrate',1)">↺ 清除校零</button>
+        <button class="btn" onclick="ctrl('lock')">🔒 锁定读数</button>
+      </div>
+      <div class="grid3">
+        <button class="btn" onclick="ctrl('next_skin')">🎨 切换皮肤</button>
+        <button class="btn" onclick="ctrl('cycle_tol')">⚙ 切换容差</button>
+        <button class="btn pri" onclick="ctrl('speak_angle')">🔊 报角度</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let tabAutoSet=false, connecting=false, volDrag=false, volTimer=null;
+const $=id=>document.getElementById(id);
+function fmtTime(ms){if(!ms||ms<0)return'00:00';let s=Math.floor(ms/1000);return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
+function switchTab(k){
+  $('tWifi').classList.toggle('active',k==='wifi');
+  $('tCtrl').classList.toggle('active',k==='ctrl');
+  $('pWifi').classList.toggle('active',k==='wifi');
+  $('pCtrl').classList.toggle('active',k==='ctrl');
+}
+function togglePass(){
+  const p=$('pass'), b=event.target;
+  if(p.type==='password'){p.type='text';b.textContent='隐藏'}else{p.type='password';b.textContent='显示'}
+}
+function showMsg(cls,html){const m=$('wifiMsg');m.className='msg show '+cls;m.innerHTML=html}
+function rssiBars(r){return r>=-55?'▂▄▆█':r>=-67?'▂▄▆░':r>=-78?'▂▄░░':'▂░░░'}
+
+async function scanWifi(){
+  const b=$('btnScan'), list=$('scanList');
+  b.disabled=true; b.textContent='⏳ 正在扫描附近 Wi-Fi（约 2 秒）...';
+  list.innerHTML='<div style="text-align:center;color:var(--mut);padding:14px;font-size:13px">扫描中，请稍候...</div>';
+  try{
+    const r=await fetch('/api/wifi/scan'); const d=await r.json();
+    if(!d.ok||!d.networks||!d.networks.length){
+      list.innerHTML='<div style="text-align:center;color:var(--mut);padding:12px;font-size:13px">未扫描到 2.4 GHz Wi-Fi，请重试或手动输入</div>';
+    }else{
+      list.innerHTML='';
+      d.networks.forEach(n=>{
+        const el=document.createElement('div');
+        el.className='net';
+        el.innerHTML=`<span class="net-name">${esc(n.ssid)}</span><span class="net-meta"><span>${n.open?'开放':'🔒'}</span><span class="sig">${rssiBars(n.rssi)}</span><span>${n.rssi}dBm</span></span>`;
+        el.onclick=()=>{
+          document.querySelectorAll('.net').forEach(x=>x.classList.remove('sel'));
+          el.classList.add('sel');
+          $('ssid').value=n.ssid;
+          $('pass').focus();
+        };
+        list.appendChild(el);
+      });
+    }
+  }catch(e){
+    list.innerHTML='<div style="text-align:center;color:var(--red);padding:12px;font-size:13px">扫描请求失败，请检查与设备的连接</div>';
+  }
+  b.disabled=false; b.textContent='🔍 重新扫描附近 Wi-Fi 网络';
+}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+
+async function connectWifi(){
+  const ssid=$('ssid').value.trim(), password=$('pass').value;
+  if(!ssid){showMsg('err','请先选择或输入 Wi-Fi 名称 (SSID)');return}
+  $('btnConn').disabled=true; connecting=true;
+  showMsg('info','正在保存并连接 <b>'+esc(ssid)+'</b>，请保持当前页面，约 3–10 秒后将显示结果...');
+  try{
+    const r=await fetch('/api/wifi/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid,password})});
+    const d=await r.json();
+    if(!d.ok){connecting=false;showMsg('err',esc(d.msg||'保存失败'))}
+  }catch(e){showMsg('info','指令已发送，设备正在尝试连接 Wi-Fi...')}
+  $('btnConn').disabled=false;
+}
+
+async function resetWifi(){
+  if(!confirm('确定清除已保存的 Wi-Fi 并重新进入热点配网模式吗？'))return;
+  try{
+    await fetch('/api/wifi/reset',{method:'POST'});
+    showMsg('info','已清除 Wi-Fi 配置！请连接热点 <b>ESP32-S3-Setup</b> 后访问 <b>http://192.168.4.1</b>');
+  }catch(e){}
+}
+
+async function ctrl(cmd,val){
+  const body=val===undefined?{cmd}:{cmd,val};
+  try{await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});poll();}catch(e){}
+}
+function onVolInput(v){
+  volDrag=true; $('volTxt').textContent=v+'%';
+  clearTimeout(volTimer); volTimer=setTimeout(()=>sendVol(v),120);
+}
+function sendVol(v){
+  clearTimeout(volTimer); volDrag=false; ctrl('volume',parseInt(v,10));
+}
+
+async function poll(){
+  try{
+    const r=await fetch('/api/status'); const d=await r.json();
+    const w=d.wifi, p=d.player, l=d.level, u=d.ui;
+    if(!tabAutoSet){
+      tabAutoSet=true;
+      if(w.connected && location.hostname!=='192.168.4.1') switchTab('ctrl');
+    }
+    const b=$('wifiBadge');
+    if(w.connected){
+      b.className='badge ok'; b.textContent='已联网 · '+w.sta_ip;
+      $('subInfo').textContent='Wi-Fi: '+w.ssid+' ('+w.rssi+' dBm)';
+      if(connecting){
+        connecting=false;
+        const url='http://'+w.sta_ip+'/';
+        showMsg('ok','✅ Wi-Fi 连接成功！设备局域网 IP：<b><a href="'+url+'">'+url+'</a></b><br>热点将在 10 秒后自动关闭，请切回您的 Wi-Fi 访问上述地址或使用 DLNA 投屏。');
+      }
+    }else if(w.ap_active){
+      b.className='badge ap'; b.textContent='配网模式 · '+w.ap_ip;
+      $('subInfo').textContent='热点: '+w.ap_ssid+' · 请配置 Wi-Fi';
+      if(connecting && w.reason){
+        showMsg('err','连接 <b>'+esc(w.ssid)+'</b> 暂时失败（原因码 '+w.reason+'，常见为密码错误或非 2.4G 频段），可核对密码后重试。');
+      }
+    }else{
+      b.className='badge ap'; b.textContent='连接中...';
+      $('subInfo').textContent='正在连接 '+w.ssid;
+    }
+    $('kvState').textContent=w.connected?'已连接':(w.ap_active?'等待配网 (AP 模式)':'连接中');
+    $('kvSsid').textContent=w.ssid||'未配置';
+    $('kvStaIp').textContent=w.sta_ip||'--';
+    $('kvApIp').textContent=w.ap_ssid+' / '+w.ap_ip+(w.ap_active?' (开启)':' (已自动关闭)');
+
+    [0,1,2].forEach(i=>$('pg'+i).classList.toggle('active-pg',u.page===i));
+    $('blStat').textContent='背光：'+(u.backlight?'开':'关');
+
+    if(p){
+      $('plState').textContent=p.state_name||'待机';
+      $('plTitle').textContent=p.title||'暂无播放曲目';
+      $('plArtist').textContent=p.artist||(p.album||'使用手机音乐 App 投屏到本机即可播放');
+      $('plPos').textContent=fmtTime(p.position_ms);
+      $('plDur').textContent=p.duration_ms?fmtTime(p.duration_ms):'--:--';
+      $('plFmt').textContent=p.rate?(p.protocol+' '+(p.rate/1000).toFixed(1)+'k'):'DLNA';
+      const pct=p.duration_ms?Math.min(100,100*p.position_ms/p.duration_ms):0;
+      $('plBar').style.width=pct.toFixed(1)+'%';
+      $('btnPlay').textContent=(p.state===2||p.state===1)?'⏸ 暂停':'▶ 播放';
+      $('btnMute').textContent=p.mute?'🔊 取消静音':'🔇 静音';
+      if(!volDrag){$('volSlider').value=p.volume; $('volTxt').textContent=p.mute?'静音':(p.volume+'%');}
+    }
+    if(l){
+      const cls=l.is_level?'v lvl-ok':'v lvl-tilt';
+      $('angX').className=cls; $('angY').className=cls;
+      $('angX').textContent=l.valid?((l.x>=0?'+':'')+l.x.toFixed(1)+'°'):'--';
+      $('angY').textContent=l.valid?((l.y>=0?'+':'')+l.y.toFixed(1)+'°'):'--';
+      $('lvlBadge').textContent=(l.is_level?'✅ 已水平 · ':'')+'容差 ±'+l.tol.toFixed(1)+'°';
+    }
+  }catch(e){}
+}
+poll();
+setInterval(poll,1500);
+</script>
+</body>
+</html>
