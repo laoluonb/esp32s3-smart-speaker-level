@@ -1,5 +1,6 @@
 #include "dmr.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_mac.h"
 #include "internal.h"
 #include "services.inc"
@@ -302,8 +303,12 @@ esp_err_t dmr_start(void) {
     ADD("/upnp/event/%s", HTTP_SUBSCRIBE, subscribe);
     ADD("/upnp/event/%s", HTTP_UNSUBSCRIBE, subscribe);
   }
-  if (xTaskCreatePinnedToCore(ssdp, "ssdp", 4096, NULL, 4, NULL, 0) != pdPASS ||
-      xTaskCreatePinnedToCore(events, "gena", 5120, NULL, 4, NULL, 0) != pdPASS)
+  if (xTaskCreatePinnedToCoreWithCaps(ssdp, "ssdp", 4096, NULL, 4, NULL, 0,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
+          pdPASS ||
+      xTaskCreatePinnedToCoreWithCaps(events, "gena", 5120, NULL, 4, NULL, 0,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
+          pdPASS)
     return ESP_ERR_NO_MEM;
   return ESP_OK;
 }

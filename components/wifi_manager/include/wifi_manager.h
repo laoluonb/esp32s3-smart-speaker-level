@@ -24,9 +24,11 @@ void wifi_manager_get_ssid(char *buf, size_t len);
 int wifi_manager_rssi(void);
 int wifi_manager_last_reason(void);
 
-// Scan nearby 2.4 GHz APs (deduplicated & sorted by RSSI descending).
-// Returns number of networks written (>= 0) or negative on error.
-int wifi_manager_scan(wifi_scan_item_t *out, int max_items);
+// Trigger an asynchronous, AP-friendly 2.4 GHz Wi-Fi scan in wifi_mgmt task.
+esp_err_t wifi_manager_scan_start(void);
+bool wifi_manager_scan_running(void);
+// Copy cached scan results (deduplicated & sorted by RSSI descending).
+int wifi_manager_scan_get(wifi_scan_item_t *out, int max_items);
 
 // Persist SSID + password in NVS and immediately attempt STA connection.
 esp_err_t wifi_manager_connect_and_save(const char *ssid, const char *password);

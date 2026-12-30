@@ -727,7 +727,8 @@ esp_err_t stream_player_init(void) {
   ESP_RETURN_ON_ERROR(audio_bus_init(16000), "player", "i2s");
   ESP_RETURN_ON_ERROR(audio_codec_init(true, true), "player", "codec");
   ESP_RETURN_ON_ERROR(output(), "player", "volume");
-  if (xTaskCreatePinnedToCore(network, "fetch", 8192, NULL, 6, NULL, 0) !=
+  if (xTaskCreatePinnedToCoreWithCaps(network, "fetch", 8192, NULL, 6, NULL, 0,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
           pdPASS ||
       xTaskCreatePinnedToCore(consumer, "decode", 16384, NULL, 8, NULL, 1) !=
           pdPASS)

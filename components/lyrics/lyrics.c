@@ -389,7 +389,9 @@ esp_err_t lyrics_start(void) {
       heap_caps_malloc(sizeof(*search), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!search)
     return ESP_ERR_NO_MEM;
-  if (xTaskCreatePinnedToCore(worker, "lyrics", 8192, search, 2, NULL, 0) !=
+  if (xTaskCreatePinnedToCoreWithCaps(worker, "lyrics", 8192, search, 2, NULL,
+                                      0,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
       pdPASS) {
     free(search);
     return ESP_ERR_NO_MEM;

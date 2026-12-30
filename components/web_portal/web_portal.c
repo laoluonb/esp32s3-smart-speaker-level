@@ -2,6 +2,7 @@
 #include "board_qma6100p.h"
 #include "cJSON.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -26,6 +27,7 @@ static esp_err_t send_json(httpd_req_t *req, cJSON *root) {
     return httpd_resp_send_500(req);
   httpd_resp_set_type(req, "application/json; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "Connection", "close");
   esp_err_t e = httpd_resp_sendstr(req, s);
   free(s);
   return e;
@@ -53,12 +55,40 @@ static char *read_body(httpd_req_t *req, size_t max_len) {
 }
 
 static esp_err_t handle_index(httpd_req_t *req) {
+  ESP_LOGI(TAG, "GET / (internal heap=%u)",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL |
+                                             MALLOC_CAP_8BIT));
   httpd_resp_set_type(req, "text/html; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+  httpd_resp_set_hdr(req, "Connection", "close");
   size_t len = (size_t)(index_html_end - index_html_start);
   if (len > 0 && index_html_start[len - 1] == '\0')
     len--;
-  return httpd_resp_send(req, (const char *)index_html_start, (ssize_t)len);
+  // Stream in 2 KiB chunks to keep lwIP internal TX pbuf pressure tiny.
+  const char *p = (const char *)index_html_start;
+  while (len > 0) {
+    size_t n = len > 2048 ? 2048 : len;
+    esp_err_t e = httpd_resp_send_chunk(req, p, (ssize_t)n);
+    if (e != ESP_OK)
+      return e;
+    p += n;
+    len -= n;
+  }
+  return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static esp_err_t handle_favicon(httpd_req_t *req) {
+  httpd_resp_set_status(req, "204 No Content");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t handle_captive(httpd_req_t *req) {
+  httpd_resp_set_status(req, "302 Temporary Redirect");
+  httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  return httpd_resp_send(req, NULL, 0);
 }
 
 static esp_err_t handle_status(httpd_req_t *req) {
@@ -68,7 +98,6 @@ static esp_err_t handle_status(httpd_req_t *req) {
   if (!root)
     return httpd_resp_send_500(req);
 
-  // Wi-Fi status
   cJSON *wf = cJSON_AddObjectToObject(root, "wifi");
   bool conn = wifi_manager_connected();
   bool ap_on = wifi_manager_ap_active();
@@ -90,14 +119,13 @@ static esp_err_t handle_status(httpd_req_t *req) {
   cJSON_AddNumberToObject(wf, "rssi", wifi_manager_rssi());
   cJSON_AddNumberToObject(wf, "reason", wifi_manager_last_reason());
 
-  // UI status
   cJSON *ui = cJSON_AddObjectToObject(root, "ui");
   cJSON_AddNumberToObject(ui, "page", (int)ui_page());
   cJSON_AddBoolToObject(ui, "backlight", ui_is_lit());
   cJSON_AddBoolToObject(ui, "help_open", ui_help_is_open());
 
-  // Player status
-  player_info_t *p = calloc(1, sizeof(*p));
+  player_info_t *p =
+      heap_caps_calloc(1, sizeof(*p), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (p) {
     stream_player_snapshot(p);
     cJSON *pl = cJSON_AddObjectToObject(root, "player");
@@ -116,7 +144,6 @@ static esp_err_t handle_status(httpd_req_t *req) {
     free(p);
   }
 
-  // Spirit level status
   cJSON *lv = cJSON_AddObjectToObject(root, "level");
   float x = 0.f, y = 0.f;
   bool is_lvl = false;
@@ -132,22 +159,38 @@ static esp_err_t handle_status(httpd_req_t *req) {
     }
   }
   cJSON_AddBoolToObject(lv, "valid", valid);
-  cJSON_AddNumberToObject(lv, "x", roundf(x * 10.f) / 10.f);
-  cJSON_AddNumberToObject(lv, "y", roundf(y * 10.f) / 10.f);
+  cJSON_AddNumberToObject(lv, "x", (double)((int)lroundf(x * 10.f)) / 10.0);
+  cJSON_AddNumberToObject(lv, "y", (double)((int)lroundf(y * 10.f)) / 10.0);
   cJSON_AddBoolToObject(lv, "is_level", is_lvl);
-  cJSON_AddNumberToObject(lv, "tol", roundf(qma_tolerance() * 10.f) / 10.f);
+  cJSON_AddNumberToObject(
+      lv, "tol", (double)((int)lroundf(qma_tolerance() * 10.f)) / 10.0);
 
   return send_json(req, root);
 }
 
+// Non-blocking scan endpoint:
+// GET /api/wifi/scan?start=1 triggers async AP-friendly scan and returns immediately;
+// GET /api/wifi/scan returns {ok, scanning, networks:[...]} from PSRAM cache.
 static esp_err_t handle_wifi_scan(httpd_req_t *req) {
-  wifi_scan_item_t *list = calloc(20, sizeof(*list));
+  char q[32] = {0};
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+    char val[8] = {0};
+    if (httpd_query_key_value(q, "start", val, sizeof(val)) == ESP_OK &&
+        val[0] == '1') {
+      wifi_manager_scan_start();
+    }
+  }
+
+  wifi_scan_item_t *list =
+      heap_caps_calloc(20, sizeof(*list), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!list)
     return httpd_resp_send_500(req);
-  int n = wifi_manager_scan(list, 20);
+  int n = wifi_manager_scan_get(list, 20);
+  bool running = wifi_manager_scan_running();
 
   cJSON *root = cJSON_CreateObject();
-  cJSON_AddBoolToObject(root, "ok", n >= 0);
+  cJSON_AddBoolToObject(root, "ok", true);
+  cJSON_AddBoolToObject(root, "scanning", running);
   cJSON *arr = cJSON_AddArrayToObject(root, "networks");
   for (int i = 0; i < n; i++) {
     cJSON *it = cJSON_CreateObject();
@@ -196,12 +239,15 @@ static esp_err_t handle_wifi_connect(httpd_req_t *req) {
 }
 
 static esp_err_t handle_wifi_reset(httpd_req_t *req) {
-  wifi_manager_reset_config();
   ui_toast("已进入配网模式");
   cJSON *root = cJSON_CreateObject();
   cJSON_AddBoolToObject(root, "ok", true);
-  cJSON_AddStringToObject(root, "msg", "已清除 Wi-Fi 配置并开启配网热点 ESP32-S3-Setup");
-  return send_json(req, root);
+  cJSON_AddStringToObject(
+      root, "msg", "已清除 Wi-Fi 配置并开启配网热点 ESP32-S3-Setup");
+  esp_err_t e = send_json(req, root);
+  vTaskDelay(pdMS_TO_TICKS(180));
+  wifi_manager_reset_config();
+  return e;
 }
 
 static esp_err_t handle_control(httpd_req_t *req) {
@@ -231,7 +277,8 @@ static esp_err_t handle_control(httpd_req_t *req) {
   } else if (!strcmp(cmd, "pause")) {
     stream_player_pause();
   } else if (!strcmp(cmd, "toggle_play")) {
-    player_info_t *p = calloc(1, sizeof(*p));
+    player_info_t *p =
+        heap_caps_calloc(1, sizeof(*p), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p) {
       stream_player_snapshot(p);
       if (p->state == PLAYER_PLAYING || p->state == PLAYER_BUFFERING)
@@ -259,7 +306,8 @@ static esp_err_t handle_control(httpd_req_t *req) {
     stream_player_volume((uint8_t)val);
     ui_show_vol_osd();
   } else if (!strcmp(cmd, "mute")) {
-    player_info_t *p = calloc(1, sizeof(*p));
+    player_info_t *p =
+        heap_caps_calloc(1, sizeof(*p), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p) {
       stream_player_snapshot(p);
       bool next_m = (cJSON_IsNumber(jv)) ? (val != 0) : !p->mute;
@@ -312,22 +360,21 @@ static esp_err_t handle_control(httpd_req_t *req) {
   return send_json(req, root);
 }
 
-// Redirect captive portal checks (Android / iOS / Windows) to http://192.168.4.1/
 static esp_err_t handle_not_found(httpd_req_t *req, httpd_err_code_t err) {
   (void)err;
-  if (wifi_manager_ap_active()) {
-    httpd_resp_set_status(req, "302 Temporary Redirect");
-    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
-    return httpd_resp_send(req, NULL, 0);
-  }
+  if (wifi_manager_ap_active())
+    return handle_captive(req);
   httpd_resp_set_status(req, "404 Not Found");
+  httpd_resp_set_hdr(req, "Connection", "close");
   return httpd_resp_sendstr(req, "Not Found");
 }
 
-// Minimal Captive Portal DNS server (UDP:53) replying 192.168.4.1 while SoftAP is active
+// Standards-compliant Captive Portal DNS responder (UDP:53, PSRAM stack).
+// Strips trailing EDNS0 OPT additional records and returns clean NODATA for
+// AAAA/HTTPS queries so modern phones open http://192.168.4.1/ instantly.
 static void captive_dns_task(void *arg) {
   (void)arg;
-  uint8_t buf[256];
+  uint8_t buf[512];
   for (;;) {
     if (!wifi_manager_ap_active()) {
       vTaskDelay(pdMS_TO_TICKS(1000));
@@ -359,36 +406,69 @@ static void captive_dns_task(void *arg) {
                        &flen);
       if (n < 12)
         continue;
-      // Only answer standard queries (QR == 0)
-      if (buf[2] & 0x80)
+      if (buf[2] & 0x80) // Ignore responses
         continue;
-      esp_netif_ip_info_t ap_ip = wifi_manager_ap_ip();
-      uint32_t ip_addr = ap_ip.ip.addr ? ap_ip.ip.addr : inet_addr("192.168.4.1");
+      uint16_t qdcount = ((uint16_t)buf[4] << 8) | buf[5];
+      if (qdcount == 0)
+        continue;
 
-      // Build minimal DNS A-record response pointing to 192.168.4.1
-      buf[2] = 0x81; // Response, recursion desired
-      buf[3] = 0x80; // Recursion available, no error
-      buf[6] = 0x00;
-      buf[7] = 0x01; // 1 Answer
+      // Walk first question QNAME to locate exact end of question (skipping EDNS0 OPT)
+      int pos = 12;
+      while (pos < n && buf[pos] != 0) {
+        if ((buf[pos] & 0xC0) == 0xC0) {
+          pos += 2;
+          goto qname_end;
+        }
+        pos += 1 + buf[pos];
+      }
+      if (pos >= n)
+        continue;
+      pos++; // skip trailing 0x00 root label
+    qname_end:
+      if (pos + 4 > n)
+        continue;
+      uint16_t qtype = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
+      int qend = pos + 4;
+      if (qend + 16 > (int)sizeof(buf))
+        continue;
+
+      // Header flags: QR=1, AA=1, RD preserved, RA=1, RCODE=0
+      buf[2] = (uint8_t)(0x84 | (buf[2] & 0x01));
+      buf[3] = 0x80;
+      buf[4] = 0x00;
+      buf[5] = 0x01; // QDCOUNT = 1
       buf[8] = 0x00;
-      buf[9] = 0x00;
+      buf[9] = 0x00; // NSCOUNT = 0
       buf[10] = 0x00;
-      buf[11] = 0x00;
-      uint8_t *ans = buf + n;
-      ans[0] = 0xC0;
-      ans[1] = 0x0C; // Name pointer to question at offset 12
-      ans[2] = 0x00;
-      ans[3] = 0x01; // Type A
-      ans[4] = 0x00;
-      ans[5] = 0x01; // Class IN
-      ans[6] = 0x00;
-      ans[7] = 0x00;
-      ans[8] = 0x00;
-      ans[9] = 0x1E; // TTL 30s
-      ans[10] = 0x00;
-      ans[11] = 0x04; // RDLENGTH 4
-      memcpy(ans + 12, &ip_addr, 4);
-      sendto(fd, buf, n + 16, 0, (struct sockaddr *)&from, flen);
+      buf[11] = 0x00; // ARCOUNT = 0 (strips EDNS0 OPT)
+
+      if (qtype == 1 || qtype == 255) { // A or ANY
+        esp_netif_ip_info_t ap_ip = wifi_manager_ap_ip();
+        uint32_t ip_addr =
+            ap_ip.ip.addr ? ap_ip.ip.addr : inet_addr("192.168.4.1");
+        buf[6] = 0x00;
+        buf[7] = 0x01; // ANCOUNT = 1
+        uint8_t *ans = buf + qend;
+        ans[0] = 0xC0;
+        ans[1] = 0x0C; // Pointer to QNAME at offset 12
+        ans[2] = 0x00;
+        ans[3] = 0x01; // Type A
+        ans[4] = 0x00;
+        ans[5] = 0x01; // Class IN
+        ans[6] = 0x00;
+        ans[7] = 0x00;
+        ans[8] = 0x00;
+        ans[9] = 0x1E; // TTL 30s
+        ans[10] = 0x00;
+        ans[11] = 0x04; // RDLENGTH 4
+        memcpy(ans + 12, &ip_addr, 4);
+        sendto(fd, buf, qend + 16, 0, (struct sockaddr *)&from, flen);
+      } else {
+        // Clean NOERROR/NODATA for AAAA / HTTPS / SVCB queries
+        buf[6] = 0x00;
+        buf[7] = 0x00; // ANCOUNT = 0
+        sendto(fd, buf, qend, 0, (struct sockaddr *)&from, flen);
+      }
     }
     close(fd);
   }
@@ -397,12 +477,14 @@ static void captive_dns_task(void *arg) {
 esp_err_t web_portal_start(void) {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.core_id = 0;
-  cfg.task_priority = 4;
-  cfg.stack_size = 6144;
+  cfg.task_priority = 5;
+  cfg.stack_size = 5120;
   cfg.server_port = 80;
   cfg.ctrl_port = 32769; // Distinct from DLNA DMR's default 32768
-  cfg.max_open_sockets = 4;
-  cfg.max_uri_handlers = 10;
+  cfg.max_open_sockets = 7;
+  cfg.max_uri_handlers = 16;
+  cfg.recv_wait_timeout = 2;
+  cfg.send_wait_timeout = 5;
   cfg.lru_purge_enable = true;
 
   httpd_handle_t srv = NULL;
@@ -410,6 +492,17 @@ esp_err_t web_portal_start(void) {
 
   const httpd_uri_t routes[] = {
       {.uri = "/", .method = HTTP_GET, .handler = handle_index},
+      {.uri = "/favicon.ico", .method = HTTP_GET, .handler = handle_favicon},
+      {.uri = "/generate_204", .method = HTTP_GET, .handler = handle_captive},
+      {.uri = "/gen_204", .method = HTTP_GET, .handler = handle_captive},
+      {.uri = "/hotspot-detect.html",
+       .method = HTTP_GET,
+       .handler = handle_captive},
+      {.uri = "/connecttest.txt",
+       .method = HTTP_GET,
+       .handler = handle_captive},
+      {.uri = "/ncsi.txt", .method = HTTP_GET, .handler = handle_captive},
+      {.uri = "/canonical.html", .method = HTTP_GET, .handler = handle_captive},
       {.uri = "/api/status", .method = HTTP_GET, .handler = handle_status},
       {.uri = "/api/wifi/scan",
        .method = HTTP_GET,
@@ -428,7 +521,9 @@ esp_err_t web_portal_start(void) {
   }
   httpd_register_err_handler(srv, HTTPD_404_NOT_FOUND, handle_not_found);
 
-  xTaskCreatePinnedToCore(captive_dns_task, "cap_dns", 2560, NULL, 3, NULL, 0);
+  xTaskCreatePinnedToCoreWithCaps(captive_dns_task, "cap_dns", 3072, NULL, 3,
+                                  NULL, 0,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   ESP_LOGI(TAG, "Web Portal started on :80 (AP setup http://192.168.4.1/)");
   return ESP_OK;
 }
