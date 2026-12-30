@@ -98,9 +98,13 @@ static void encode(char *dst, const char *src) {
 static bool valid(uint32_t id) {
   player_info_t p;
   stream_player_snapshot(&p);
-  return p.track == id;
+  return p.track == id && (p.state == PLAYER_PLAYING ||
+                          p.state == PLAYER_BUFFERING ||
+                          p.state == PLAYER_PAUSED);
 }
 static cJSON *request(const char *url, uint32_t id) {
+  if (!valid(id))
+    return NULL;
   bool secure = !strncasecmp(url, "https://", 8);
   if (!secure && strncasecmp(url, "http://", 7))
     return false;
@@ -289,7 +293,10 @@ static void worker(void *arg) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(200));
     stream_player_snapshot(&p);
-    if (seen == p.track || !wifi_manager_connected())
+    // A URI alone may be rejected by the decoder or replaced during a skip.
+    // Wait for actual PCM output before starting any lyric connections.
+    if (seen == p.track || p.state != PLAYER_PLAYING || !p.position_ms ||
+        !wifi_manager_connected())
       continue;
     seen = p.track;
     if (!p.title[0])
@@ -389,8 +396,9 @@ esp_err_t lyrics_start(void) {
       heap_caps_malloc(sizeof(*search), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!search)
     return ESP_ERR_NO_MEM;
-  if (xTaskCreatePinnedToCoreWithCaps(worker, "lyrics", 8192, search, 2, NULL,
-                                      0,
+  // Share CPU0 with IDLE0 even during a synchronous HTTPS handshake.
+  if (xTaskCreatePinnedToCoreWithCaps(worker, "lyrics", 8192, search,
+                                      tskIDLE_PRIORITY, NULL, 0,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
       pdPASS) {
     free(search);

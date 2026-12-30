@@ -443,6 +443,10 @@ static void detect_task(void *arg) {
           done = true;
         } else if (state == ESP_MN_STATE_TIMEOUT)
           done = true;
+        // With music playing, queued AFE frames can keep fetch() ready for
+        // the entire command window. Give the keys, display and IDLE1 a turn.
+        if (!done && blocks % 4 == 0)
+          vTaskDelay(pdMS_TO_TICKS(4));
       }
     if (done) {
       if (id < 0 || id > 22)
