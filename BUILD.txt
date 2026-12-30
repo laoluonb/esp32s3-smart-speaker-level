@@ -4,7 +4,7 @@ ESP32-S3 Smart Speaker & 3-Skin Voice Spirit Level | ATK-DNESP32S3 V1.4 | ESP32-
 Build Outputs (Sanitized Public Release, ESP-IDF 5.4.5):
 - Bootloader:      20,976 B @ 0x0
 - Partition Table:  3,072 B @ 0x8000
-- App (s3_dmr.bin): 3,187,920 B @ 0x10000 (factory 4 MiB; 24.0% free)
+- App (s3_dmr.bin): 3,191,792 B @ 0x10000 (factory 4 MiB; 23.9% free)
 - SR Models:       3,994,805 B @ 0x410000 (model 8 MiB; ~52.4% free)
 
 Wi-Fi Provisioning & Web Control Portal (Port 80):
@@ -21,6 +21,7 @@ ESP-SR 2.6.2 Configuration:
 
 Audio & Anti-Pop Chain:
 - 1 MiB ring, adaptive startup/refill; FLAC frame and M4A AAC-LC sample-table Range seek
+- Continuous HTTP with 32 KiB Range recovery on stalled streams; TCP receive window 24 MSS, SACK enabled
 - Cascaded low-pass for >48 kHz, TPDF dither for >16-bit FLAC/WAV
 - Serialized output worker, GENA retry and late SetNext support
 - ES8388 max analog gain 0x1e (0 dB), PA_TRIM=3, DAC soft-mute ramp (48 ms @ 16 kHz) + 25 ms PA settle

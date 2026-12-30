@@ -35,7 +35,7 @@ void stream_player_watch_end(void) {
 static char *url;
 static uint8_t *ring, *chunk;
 static size_t head, used;
-static unsigned generation, ready, stat_underruns;
+static unsigned generation, ready, stat_underruns, stat_ranges;
 static uint64_t stat_rx_bytes;
 static bool active, eof, failed, is_ducked;
 static atomic_bool audible, pa_on;
@@ -44,7 +44,7 @@ static session_t feed;
 static format_info known;
 static uint64_t range_offset;
 static bool range_read, no_range;
-// Byte budgets represent ~0.5s at startup, ~0.75s after a stall.
+// Increase the refill margin for repeated stalls, not the initial latency.
 static size_t budget(const session_t *d, bool refill) {
   uint64_t bps = d->fmt.bitrate;
   if (!bps && d->length && d->fmt.duration)
@@ -54,7 +54,8 @@ static size_t budget(const session_t *d, bool refill) {
   if (!bps)
     bps = (d->fmt.kind == FLAC || d->fmt.rate > 48000) ? 2400000 : 128000;
   size_t cap = refill ? 262144 : 131072;
-  uint64_t n = bps * (refill ? 750 : 500) / 8000;
+  unsigned ms = !refill ? 500 : stat_underruns > 1 ? 2000 : 1000;
+  uint64_t n = bps * ms / 8000;
   return n < 4096 ? 4096 : n > cap ? cap : n;
 }
 // Only the output worker and a serialized spoken prompt can touch the codec.
@@ -165,7 +166,7 @@ static void restart(bool run, player_state_t state, uint32_t pos) {
   active = run;
   eof = failed = false;
   used = head = 0;
-  stat_underruns = 0;
+  stat_underruns = stat_ranges = 0;
   stat_rx_bytes = 0;
   s.state = state;
   s.position_ms = pos;
@@ -577,7 +578,7 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
     LOCK();
     size_t ring_k = used / 1024;
     uint64_t rx_now = stat_rx_bytes;
-    unsigned ur = stat_underruns;
+    unsigned ur = stat_underruns, ranges = stat_ranges;
     uint32_t pos = s.position_ms;
     bool aud = audible, pa = pa_on;
     uint8_t vol = s.volume;
@@ -587,10 +588,10 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
         dt_ms ? (uint32_t)(((rx_now - stat_rx0) * 1000) / dt_ms / 1024) : 0;
     ESP_LOGI("player",
              "[stat] pos=%ums %u->%uHz ring=%uK/%uK rx=%uKB/s peak=%d ur=%u "
-             "vol=%u aud=%d pa=%d",
+             "vol=%u aud=%d pa=%d ranges=%u",
              (unsigned)pos, (unsigned)f->rate, (unsigned)hw_rate,
              (unsigned)ring_k, (unsigned)(CAP / 1024), (unsigned)kbps,
-             stat_peak, ur, (unsigned)vol, (int)aud, (int)pa);
+             stat_peak, ur, (unsigned)vol, (int)aud, (int)pa, ranges);
     ESP_LOGI("player", "internal free=%u min=%u max_block=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL |
                                                MALLOC_CAP_8BIT),
@@ -658,15 +659,35 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
   return ok;
 }
 typedef struct {
-  uint64_t start;
+  uint64_t start, end, total;
+  bool valid, close;
   char type[128];
 } headers_t;
+static bool parse_range(headers_t *h, const char *p) {
+  if (strncasecmp(p, "bytes ", 6))
+    return false;
+  p += 6;
+  char *q;
+  h->start = strtoull(p, &q, 10);
+  if (q == p || *q != '-')
+    return false;
+  p = q + 1;
+  h->end = strtoull(p, &q, 10);
+  if (q == p || *q != '/' || h->end < h->start || h->end == UINT64_MAX)
+    return false;
+  p = q + 1;
+  if (!strcmp(p, "*"))
+    return true;
+  h->total = strtoull(p, &q, 10);
+  return q != p && !*q && h->total > h->end;
+}
 static esp_err_t header(esp_http_client_event_t *ev) {
   if (ev->event_id == HTTP_EVENT_ON_HEADER) {
     headers_t *a = ev->user_data;
-    if (!strcasecmp(ev->header_key, "Content-Range") &&
-        !strncasecmp(ev->header_value, "bytes ", 6))
-      a->start = strtoull(ev->header_value + 6, NULL, 10);
+    if (!strcasecmp(ev->header_key, "Content-Range"))
+      a->valid = parse_range(a, ev->header_value);
+    if (!strcasecmp(ev->header_key, "Connection"))
+      a->close = !strcasecmp(ev->header_value, "close");
     if (!strcasecmp(ev->header_key, "Content-Type"))
       strlcpy(a->type, ev->header_value, sizeof a->type);
   }
@@ -674,7 +695,10 @@ static esp_err_t header(esp_http_client_event_t *ev) {
 }
 // Each attempt starts from the original URI, since redirect targets can expire.
 // cursor counts only committed bytes; feed and the decoder survive retries.
-static bool attempt(session_t *d, uint64_t *cursor, bool *started) {
+typedef struct {
+  bool started, segmented, fresh, sequential;
+} transfer_t;
+static bool attempt(session_t *d, uint64_t *cursor, transfer_t *t) {
   headers_t h = {0};
   esp_http_client_config_t cfg = {.url = url,
                                   .timeout_ms = 9000,
@@ -688,50 +712,79 @@ static bool attempt(session_t *d, uint64_t *cursor, bool *started) {
   esp_http_client_handle_t c = esp_http_client_init(&cfg);
   if (!c)
     return false;
-  bool good = false;
+  bool good = false, reused = false;
   uint64_t start = *cursor;
-  for (int tries = 0; tries < 8 && current(d->id); tries++) {
+  for (int tries = 0; tries < 8 && current(d->id);) {
+    bool bounded = t->segmented && !t->sequential && start && d->length > start;
     if (start) {
-      char value[48];
-      snprintf(value, sizeof value, "bytes=%llu-", (unsigned long long)start);
-      esp_http_client_set_header(c, "Range", value);
+      char value[64];
+      if (bounded) {
+        uint64_t end = d->length - start > 32768 ? start + 32767 : d->length - 1;
+        snprintf(value, sizeof value, "bytes=%llu-%llu",
+                 (unsigned long long)start, (unsigned long long)end);
+      } else
+        snprintf(value, sizeof value, "bytes=%llu-", (unsigned long long)start);
+      if (esp_http_client_set_header(c, "Range", value))
+        break;
     } else
       esp_http_client_delete_header(c, "Range");
     h = (headers_t){0};
+    esp_http_client_set_timeout_ms(c, reused ? 1200 : 9000);
     if (esp_http_client_open(c, 0))
       break;
     int64_t length = esp_http_client_fetch_headers(c);
     int status = esp_http_client_get_status_code(c);
-    ESP_LOGI("player", "HTTP %d, bytes=%lld, offset=%llu", status,
-             (long long)length, (unsigned long long)start);
+    if (!bounded || status != 206)
+      ESP_LOGI("player", "HTTP %d, bytes=%lld, offset=%llu", status,
+               (long long)length, (unsigned long long)start);
     if (status == 301 || status == 302 || status == 303 || status == 307 ||
         status == 308) {
       if (esp_http_client_set_redirection(c))
         break;
       esp_http_client_close(c);
+      reused = false;
+      ++tries;
       continue;
     }
     if (start && (status == 416 || status == 400 ||
-                  (status == 206 && h.start != start))) {
-      start = 0;
+                  (status == 206 && (!h.valid || h.start != start)))) {
+      if (bounded)
+        t->segmented = false;
+      else
+        start = 0;
       esp_http_client_close(c);
+      reused = false;
+      ++tries;
       continue;
     }
     if ((status != 200 && status != 206) || length < 0 ||
-        (status == 206 && h.start != start))
+        (status == 206 && (!h.valid || h.start != start ||
+                           (length && h.end - start + 1 != (uint64_t)length))))
       break;
-    if (status == 200)
+    if (status == 200) {
+      if (*cursor)
+        t->sequential = true;
       start = 0;
-    if (d->range_read && !*started && !start && *cursor) {
+    }
+    uint64_t total = status == 206 ? h.total : (uint64_t)length;
+    if (t->started && d->length && total && d->length != total)
+      break;
+    if (bounded && status == 206) {
+      LOCK();
+      if (generation == d->id)
+        ++stat_ranges;
+      UNLOCK();
+    }
+    if (d->range_read && !t->started && !start && *cursor) {
       LOCK();
       if (generation == d->id)
         no_range = true;
       UNLOCK();
     }
-    if (!*started) {
+    if (!t->started) {
       d->offset = start;
       *cursor = start;
-      d->length = length > 0 ? (uint64_t)length + start : 0;
+      d->length = total ? total : length > 0 ? (uint64_t)length + start : 0;
       if (!start) {
         d->fmt = (format_info){.duration = d->fmt.duration};
         if (!strncasecmp(h.type, "audio/L16", 9)) {
@@ -749,16 +802,23 @@ static bool attempt(session_t *d, uint64_t *cursor, bool *started) {
         ready = d->id;
       }
       UNLOCK();
-      *started = true;
+      t->started = true;
     }
+    // Keep setup/redirect timeouts independent of media reads. A stalled
+    // socket must release the only fetch task so a new URI can start.
+    bool resumable = d->length && !t->sequential;
+    esp_http_client_set_timeout_ms(c, resumable ? 450 : 1800);
     uint64_t received = start;
+    bool next = false;
     while (current(d->id)) {
-      int ask = received - start < 16384 ||
-                        (d->fmt.duration && d->length &&
-                         d->length * 8000 / d->fmt.duration <= 192000)
-                    ? 4096
-                    : CHUNK_SZ;
+      bool small = received - start < 65536 || !d->fmt.duration ||
+                   d->length * 8000 / d->fmt.duration <= 384000;
+      int ask = small ? 4096 : CHUNK_SZ;
+      int64_t before = esp_timer_get_time();
       int n = esp_http_client_read(c, (char *)chunk, ask);
+      int64_t elapsed = esp_timer_get_time() - before;
+      if (!current(d->id))
+        break;
       if (n <= 0) {
         good = n == 0 && received == *cursor &&
                (d->length ? received == d->length
@@ -785,16 +845,39 @@ static bool attempt(session_t *d, uint64_t *cursor, bool *started) {
         good = true;
         break;
       }
+      if (status == 206 && received == h.end + 1 && length &&
+          esp_http_client_is_complete_data_received(c)) {
+        next = true;
+        break;
+      }
+      // IDF may return a positive short read on timeout. It may also
+      // fill a block very slowly without ever hitting a socket timeout.
+      if (resumable && (n < ask || elapsed > 600000))
+        break;
+    }
+    if (next && !h.close && !t->fresh) {
+      start = *cursor;
+      reused = true;
+      tries = 0;
+      continue;
+    }
+    if (!good && !next && resumable && *cursor && current(d->id)) {
+      if (!t->segmented)
+        ESP_LOGW("player", "slow stream at %llu; using 32 KiB ranges",
+                 (unsigned long long)*cursor);
+      t->segmented = true;
     }
     break;
   }
+  if (!good && reused)
+    t->fresh = true;
   esp_http_client_cleanup(c);
   return good;
 }
 static bool fetch(session_t *d) {
   uint64_t cursor = d->offset;
-  bool started = false;
-  for (int k = 0; k <= 4; k++) {
+  transfer_t t = {0};
+  for (int k = 0; k <= 4;) {
     for (int ms = 0;; ms += 50) {
       LOCK();
       bool valid = d->id == generation && active;
@@ -802,13 +885,16 @@ static bool fetch(session_t *d) {
       UNLOCK();
       if (!valid)
         return false;
-      if (!pause && ms >= k * 500) {
+      if (!pause && ms >= k * 150) {
         break;
       }
       vTaskDelay(pdMS_TO_TICKS(50));
     }
-    if (attempt(d, &cursor, &started))
+    uint64_t prior = cursor;
+    if (attempt(d, &cursor, &t))
       return true;
+    // A short successful range is progress, not a failed retry.
+    k = cursor > prior ? 0 : k + 1;
   }
   return false;
 }
