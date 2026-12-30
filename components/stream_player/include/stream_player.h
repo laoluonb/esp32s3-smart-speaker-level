@@ -2,6 +2,9 @@
 #include "esp_err.h"
 #include <stdbool.h>
 #include <stdint.h>
+// Leave CPU time for always-on wake word detection and the display.
+#define PLAYER_MAX_RATE 96000U
+#define PLAYER_RATE_HINT "请切换到96kHz或更低音质"
 #define URL_CAP 8193
 #define META_CAP 24577
 typedef enum {
@@ -20,6 +23,9 @@ typedef struct {
   uint8_t volume;
   bool mute, phones;
 } player_info_t;
+static inline bool player_rate_limited(const player_info_t *p) {
+  return p->state == PLAYER_ERROR && p->rate > PLAYER_MAX_RATE;
+}
 typedef struct {
   char uri[URL_CAP], meta[META_CAP];
 } media_t;

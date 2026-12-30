@@ -6,4 +6,4 @@ void dsp_process(int16_t *pcm, unsigned frames, unsigned rate, unsigned session,
 void dsp_fade_in(void);
 
 int16_t dsp_dither(int32_t);
-unsigned dsp_decimate(int16_t *, unsigned, unsigned, unsigned);
+unsigned dsp_resample(int16_t *, unsigned, unsigned, unsigned, bool);

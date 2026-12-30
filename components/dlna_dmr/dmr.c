@@ -74,6 +74,9 @@ static void hms(char *s, unsigned ms) {
 static int dispatch(int i, const char *action, char *body, char **reply) {
   player_info_t p = {0};
   char val[64], dur[24], pos[24];
+  if (i == 0 && (IS("Play") || IS("Pause") || IS("Stop") ||
+                 IS("Next") || IS("Previous")))
+    ESP_LOGI("dmr", "controller: %s", action);
   bool enqueue = IS("SetNextAVTransportURI");
   if (i == 0 && (IS("SetAVTransportURI") || enqueue)) {
     if (field(body, enqueue ? "NextURI" : "CurrentURI", m->uri,
@@ -116,6 +119,8 @@ static int dispatch(int i, const char *action, char *body, char **reply) {
       if (field(body, "Target", val, sizeof val) != 1)
         return 402;
       uint32_t t = parse_clock(val);
+      ESP_LOGI("dmr", "controller: Seek %u/%u ms", (unsigned)t,
+               (unsigned)p.duration_ms);
       return t == UINT32_MAX || stream_player_seek(t) ? 711 : 0;
     }
     if (IS("GetTransportInfo")) {

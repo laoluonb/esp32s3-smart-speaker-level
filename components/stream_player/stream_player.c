@@ -166,6 +166,8 @@ static void restart(bool run, player_state_t state, uint32_t pos) {
   active = run;
   eof = failed = false;
   used = head = 0;
+  if (run && s.rate > PLAYER_MAX_RATE)
+    s.rate = 0;
   stat_underruns = stat_ranges = 0;
   stat_rx_bytes = 0;
   s.state = state;
@@ -264,7 +266,7 @@ static void advance(void) {
     restart(false, *media->uri ? PLAYER_STOPPED : PLAYER_IDLE,
             *media->uri ? s.duration_ms : 0);
     if (*media->uri) {
-      await_next_until = esp_timer_get_time() + 5000000;
+      await_next_until = esp_timer_get_time() + 30000000;
       s.end_event++;
       if (end_listener)
         xTaskNotifyGive(end_listener);
@@ -439,6 +441,24 @@ bool stream_reposition(session_t *d, uint64_t pos) {
     vTaskDelay(2);
   }
 }
+static int16_t last_pcm[2]; // decoder task only
+static void fade_tail(unsigned id) {
+  int16_t tail[2 * 192];
+  LOCK();
+  if (generation != id || !audible || prompt_busy ||
+      s.state != PLAYER_BUFFERING || requested != applied) {
+    UNLOCK();
+    return;
+  }
+  audio_bus_begin_write();
+  UNLOCK();
+  for (int i = 0; i < 192; ++i) {
+    tail[2 * i] = last_pcm[0] * (191 - i) / 192;
+    tail[2 * i + 1] = last_pcm[1] * (191 - i) / 192;
+  }
+  size_t written;
+  audio_bus_finish_write(tail, sizeof tail, &written, 100);
+}
 size_t pull(session_t *d, void *dst, size_t len) {
   size_t i = 0;
   bool rebuffering = false;
@@ -475,8 +495,12 @@ size_t pull(session_t *d, void *dst, size_t len) {
       if (s.state == PLAYER_PLAYING) {
         s.state = PLAYER_BUFFERING;
         stat_underruns++;
-        output();
         rebuffering = true;
+        UNLOCK();
+        // DMA auto-clears to silence. Keep clocks and PA steady while
+        // waiting; the first new PCM block will fade in on resume.
+        fade_tail(d->id);
+        continue;
       }
     }
     UNLOCK();
@@ -489,7 +513,7 @@ size_t pull(session_t *d, void *dst, size_t len) {
 }
 bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
   format_info *f = &d->fmt;
-  if (f->rate < 8000 || f->rate > 192000 || f->channels < 1 ||
+  if (f->rate < 8000 || f->rate > PLAYER_MAX_RATE || f->channels < 1 ||
       f->channels > 2) {
     ESP_LOGW("player", "unsupported stream: rate=%u ch=%u", (unsigned)f->rate,
              (unsigned)f->channels);
@@ -550,13 +574,24 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
              (unsigned)f->channels,
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
   }
+  bool fold = false;
+#ifdef CONFIG_SPEAKER_DSP
+  fold = !s.phones;
+#endif
   UNLOCK();
   if (f->channels == 1)
     for (int i = count - 1; i >= 0; i--) {
       int16_t v = pcm[i];
       pcm[2 * i] = pcm[2 * i + 1] = v;
     }
-  unsigned out_count = dsp_decimate(pcm, count, dec, d->id);
+  unsigned out_count = dsp_resample(pcm, count, dec, d->id, fold);
+  // On unusually expensive streams DMA writes may never block. Leave
+  // scheduling time for speech detection and the CPU1 idle task too.
+  static int64_t last_yield;
+  if (dec > 1 && esp_timer_get_time() - last_yield > 80000) {
+    vTaskDelay(1);
+    last_yield = esp_timer_get_time();
+  }
   static int64_t stat_t0;
   static uint64_t stat_rx0;
   static unsigned stat_gen;
@@ -646,6 +681,8 @@ bool emit(session_t *d, int16_t *pcm, unsigned count, uint64_t frame) {
     audio_bus_begin_write();
     UNLOCK();
     dsp_process(pcm + 2 * sent, n, hw_rate, d->id, speaker);
+    last_pcm[0] = pcm[2 * (sent + n) - 2];
+    last_pcm[1] = pcm[2 * (sent + n) - 1];
     esp_err_t e = audio_bus_finish_write(pcm + 2 * sent, n * 4, &written, 200);
     if (e || written != n * 4)
       return false;
@@ -946,18 +983,22 @@ static void consumer(void *arg) {
         s.position_ms = s.duration_ms;
       if (dt >= 1400000) {
         restart(false, PLAYER_STOPPED, s.duration_ms);
-        await_next_until = esp_timer_get_time() + 5000000;
+        await_next_until = esp_timer_get_time() + 30000000;
         ++s.end_event;
         if (end_listener)
           xTaskNotifyGive(end_listener);
       }
     }
+    if (!active || ready != generation || s.state == PLAYER_PAUSED) {
+      UNLOCK();
+      vTaskDelay(10);
+      continue;
+    }
     size_t initial = budget(&feed, false);
     if (used >= 4 && (!memcmp(ring, "fLaC", 4) || !memcmp(ring, "RIFF", 4)) &&
         !feed.fmt.duration)
       initial = 131072;
-    if (!active || ready != generation || s.state == PLAYER_PAUSED ||
-        (!eof && used < initial)) {
+    if (!eof && used < initial) {
       UNLOCK();
       vTaskDelay(10);
       continue;
@@ -982,8 +1023,14 @@ static void consumer(void *arg) {
       if (ok && !failed) {
         ESP_LOGI("player", "EOF: next=%d", following() != NULL);
         advance();
-      } else
+      } else {
+        if (d.fmt.rate > PLAYER_MAX_RATE) {
+          s.rate = d.fmt.rate;
+          ESP_LOGW("player", "input %u Hz exceeds playback limit %u Hz",
+                   (unsigned)s.rate, (unsigned)PLAYER_MAX_RATE);
+        }
         restart(false, PLAYER_ERROR, 0);
+      }
     }
     UNLOCK();
   }

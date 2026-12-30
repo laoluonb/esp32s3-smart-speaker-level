@@ -1415,6 +1415,16 @@ static void ui(void *arg) {
         until = ms + 1600;
       }
     }
+    if (player_rate_limited(&p) &&
+        (!player_rate_limited(&old) || old.track != p.track)) {
+      strlcpy(notice, PLAYER_RATE_HINT, sizeof notice);
+      until = ms + 8000;
+      voice_changed = true;
+    } else if (!player_rate_limited(&p) && !strcmp(notice, PLAYER_RATE_HINT)) {
+      until = 0;
+      notice[0] = 0;
+      voice_changed = true;
+    }
     int cur_toast = atomic_load(&toast_seq);
     if (cur_toast != last_toast_seq) {
       last_toast_seq = cur_toast;
@@ -1757,13 +1767,15 @@ static void ui(void *arg) {
                  (unsigned)p.rate / 1000, (unsigned)p.rate % 1000 / 100);
       else
         strcpy(fmt, "DLNA");
-      bool have = lyrics_view(&p, view);
+      bool have = !player_rate_limited(&p) && lyrics_view(&p, view);
       if (!have) {
         view->cached = false;
         memset(view->line, 0, sizeof view->line);
         strlcpy(view->line[1], *p.album ? p.album : "Wi-Fi  /  DLNA",
                 sizeof view->line[1]);
-        strlcpy(view->line[2], labels[p.state], sizeof view->line[2]);
+        strlcpy(view->line[2], player_rate_limited(&p) ? PLAYER_RATE_HINT
+                                                       : labels[p.state],
+                sizeof view->line[2]);
         strlcpy(view->line[3], p.rate ? fmt : "选择音箱开始播放",
                 sizeof view->line[3]);
       }
@@ -1833,13 +1845,15 @@ static void ui(void *arg) {
                  (unsigned)p.rate / 1000, (unsigned)p.rate % 1000 / 100);
       else
         strcpy(fmt, "DLNA");
-      bool have = lyrics_view(&p, view);
+      bool have = !player_rate_limited(&p) && lyrics_view(&p, view);
       if (!have) {
         view->cached = false;
         memset(view->line, 0, sizeof view->line);
         strlcpy(view->line[1], *p.album ? p.album : "Wi-Fi  /  DLNA",
                 sizeof view->line[1]);
-        strlcpy(view->line[2], labels[p.state], sizeof view->line[2]);
+        strlcpy(view->line[2], player_rate_limited(&p) ? PLAYER_RATE_HINT
+                                                       : labels[p.state],
+                sizeof view->line[2]);
         strlcpy(view->line[3], p.rate ? fmt : "选择音箱开始播放",
                 sizeof view->line[3]);
       }

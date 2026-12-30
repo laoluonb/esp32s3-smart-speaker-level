@@ -96,18 +96,25 @@ static event_buffers *mem;
 static bool notify(subscription *sub, player_info_t *p) {
   char seq[16], *xml = mem->xml, *body = mem->body;
   snprintf(seq, sizeof seq, "%u", sub->seq);
-  if (sub->service == 0)
+  if (sub->service == 0) {
+    unsigned sec = p->position_ms / 1000;
+    unsigned track = p->state != PLAYER_IDLE;
     snprintf(
         xml, sizeof mem->xml,
         "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/AVT/\"><InstanceID "
         "val=\"0\"><TransportState val=\"%s\"/><TransportStatus "
-        "val=\"%s\"/><TransportPlaySpeed val=\"1\"/><CurrentTrackDuration "
-        "val=\"%02u:%02u:%02u\"/></InstanceID></Event>",
+        "val=\"%s\"/><TransportPlaySpeed val=\"1\"/><NumberOfTracks val=\"%u\"/>"
+        "<CurrentTrack val=\"%u\"/><CurrentTrackDuration val=\"%02u:%02u:%02u\"/>"
+        "<RelativeTimePosition val=\"%02u:%02u:%02u\"/>"
+        "<AbsoluteTimePosition val=\"%02u:%02u:%02u\"/></InstanceID></Event>",
         transport(p), p->state == PLAYER_ERROR ? "ERROR_OCCURRED" : "OK",
+        track, track,
         (unsigned)p->duration_ms / 3600000,
         (unsigned)p->duration_ms / 60000 % 60,
-        (unsigned)p->duration_ms / 1000 % 60);
-  else
+        (unsigned)p->duration_ms / 1000 % 60,
+        sec / 3600, sec / 60 % 60, sec % 60,
+        sec / 3600, sec / 60 % 60, sec % 60);
+  } else
     snprintf(
         xml, sizeof mem->xml,
         "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/RCS/\"><InstanceID "
@@ -157,10 +164,26 @@ void events(void *arg) {
   player_info_t *p = &mem->latest, *old = &mem->old;
   stream_player_watch_end();
   unsigned rev[] = {1, 1, 1};
+  int64_t remind_at = 0;
+  unsigned reminders = 0;
   for (;;) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(150));
     stream_player_snapshot(p);
     unsigned previous_end = old->end_event;
+    // A background controller may ACK the HTTP callback before its
+    // playback service resumes. Reannounce only the unchanged natural end.
+    int64_t tick = esp_timer_get_time();
+    if (p->state != PLAYER_STOPPED || !p->duration_ms ||
+        p->position_ms != p->duration_ms || old->track != p->track) {
+      remind_at = 0;
+    } else if (previous_end != p->end_event) {
+      reminders = 0;
+      remind_at = tick + 3500000;
+    } else if (remind_at && tick >= remind_at) {
+      ++rev[0];
+      remind_at = ++reminders == 1 ? tick + 8500000 : 0;
+      ESP_LOGI("gena", "still at EOF; refresh %u", reminders);
+    }
     if (p->end_event != old->end_event || p->state != old->state ||
         p->track != old->track || p->duration_ms != old->duration_ms)
       rev[0]++;
@@ -182,7 +205,8 @@ void events(void *arg) {
       if (send) {
         bool ok = notify(copy, p);
         if (copy->service == 0 &&
-            (!ok || copy->failures || previous_end != p->end_event))
+            (!ok || copy->failures || previous_end != p->end_event ||
+             p->state == PLAYER_STOPPED))
           ESP_LOGI("gena", "%s seq=%u retry=%u delivered=%d", transport(p),
                    copy->seq, copy->failures, ok);
         portENTER_CRITICAL(&spin);

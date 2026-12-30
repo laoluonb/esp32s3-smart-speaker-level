@@ -2865,6 +2865,10 @@ static __inline drflac_uint32 drflac__clz_watcom (drflac_uint32);
 
 static DRFLAC_INLINE drflac_uint32 drflac__clz(drflac_cache_t x)
 {
+#if defined(__XTENSA__) && !defined(DRFLAC_64BIT)
+    /* ESP32-S3: use the hardware leading-zero count in the Rice reader. */
+    return x ? (drflac_uint32)__builtin_clz((unsigned)x) : 32;
+#endif
 #ifdef DRFLAC_IMPLEMENT_CLZ_LZCNT
     if (drflac__is_lzcnt_supported()) {
         return drflac__clz_lzcnt(x);

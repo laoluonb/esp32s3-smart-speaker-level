@@ -232,7 +232,15 @@ esp_err_t audio_codec_deinit(void) {
 }
 
 esp_err_t audio_codec_mute(bool muted) {
-  uint8_t v;
-  ESP_RETURN_ON_ERROR(reg_read(R_DACCONTROL3, &v), TAG, "DAC mute read");
-  return reg_write(R_DACCONTROL3, (v & ~0xE4u) | 0x20u | (muted ? 4u : 0u));
+  if (!s_dev)
+    return ESP_ERR_INVALID_STATE;
+  // We own every bit in DACCONTROL3. Keep the configured ramp and avoid
+  // an extra read transaction on the shared bus at every transition.
+  uint8_t value = muted ? DAC_RAMP_MUTED : (DAC_RAMP_MUTED & ~4u);
+  esp_err_t e = reg_write(R_DACCONTROL3, value);
+  if (e != ESP_OK) {
+    vTaskDelay(pdMS_TO_TICKS(2));
+    e = reg_write(R_DACCONTROL3, value);
+  }
+  return e;
 }

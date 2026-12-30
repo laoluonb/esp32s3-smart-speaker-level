@@ -82,7 +82,7 @@ static bool flac(session_t *d) {
   f->channels = a->channels;
   ESP_LOGI("player", "FLAC open: %u Hz %u ch %u bit", (unsigned)a->sampleRate,
            (unsigned)a->channels, (unsigned)a->bitsPerSample);
-  if (!f->rate || f->channels > 2) {
+  if (!f->rate || f->rate > PLAYER_MAX_RATE || f->channels > 2) {
     ESP_LOGW("player", "FLAC unsupported: rate=%u ch=%u", (unsigned)f->rate,
              (unsigned)f->channels);
     drflac_close(a);
@@ -176,7 +176,7 @@ static bool pcm_run(session_t *d) {
   if (!d->offset && f->kind == WAVE && !wav_header(d))
     return false;
   if (f->channels < 1 || f->channels > 2 || f->rate < 8000 ||
-      f->rate > 192000 || !f->bits || f->bits % 8 || f->bits > 32)
+      f->rate > PLAYER_MAX_RATE || !f->bits || f->bits % 8 || f->bits > 32)
     return false;
   unsigned width = f->bits / 8, block = width * f->channels;
   f->bitrate = f->rate * block * 8;

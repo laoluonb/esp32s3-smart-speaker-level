@@ -131,7 +131,9 @@ static esp_err_t handle_status(httpd_req_t *req) {
     cJSON *pl = cJSON_AddObjectToObject(root, "player");
     int st = (p->state >= 0 && p->state <= PLAYER_ERROR) ? (int)p->state : 0;
     cJSON_AddNumberToObject(pl, "state", st);
-    cJSON_AddStringToObject(pl, "state_name", state_names[st]);
+    cJSON_AddStringToObject(pl, "state_name", player_rate_limited(p)
+                                                  ? PLAYER_RATE_HINT
+                                                  : state_names[st]);
     cJSON_AddStringToObject(pl, "title", p->title);
     cJSON_AddStringToObject(pl, "artist", p->artist);
     cJSON_AddStringToObject(pl, "album", p->album);
