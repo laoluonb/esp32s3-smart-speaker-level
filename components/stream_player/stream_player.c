@@ -853,18 +853,54 @@ static int16_t ima_next(ima_dec_t *d) {
   return (int16_t)d->pred;
 }
 
+typedef struct {
+  float hp_x1, hp_y1, lp_y;
+  uint32_t total, fade_n;
+} voice_cond_t;
+
+static int16_t decode_clean_sample(ima_dec_t *dec, voice_cond_t *c,
+                                   uint32_t idx) {
+  float x = (float)ima_next(dec);
+  // 220 Hz DC/rumble HPF + 5.5 kHz de-hiss LPF @ 16 kHz (clears ADPCM hiss)
+  float hp = 0.918f * (c->hp_y1 + x - c->hp_x1);
+  c->hp_x1 = x;
+  c->hp_y1 = hp;
+  c->lp_y += 0.68f * (hp - c->lp_y);
+  float v = c->lp_y * 0.72f;
+  if (idx < c->fade_n)
+    v *= (float)idx / (float)(c->fade_n ? c->fade_n : 1);
+  else if (idx + c->fade_n > c->total)
+    v *= (float)(c->total - idx) / (float)(c->fade_n ? c->fade_n : 1);
+  if (v > 23000.f)
+    v = 23000.f;
+  else if (v < -23000.f)
+    v = -23000.f;
+  return (int16_t)lroundf(v);
+}
+
 static void write_adpcm_clip(const voice_prompt_clip_t *clip, uint32_t rate) {
   if (!clip || !clip->data || clip->sample_count == 0)
     return;
   ima_dec_t dec = {.data = clip->data, .total = clip->sample_count};
-  int16_t s0 = ima_next(&dec);
-  int16_t s1 = ima_next(&dec);
+  uint32_t fade_n = 96; // 6 ms fade-in / fade-out @ 16 kHz
+  if (fade_n * 2 > clip->sample_count)
+    fade_n = clip->sample_count / 2;
+  voice_cond_t cond = {.total = clip->sample_count, .fade_n = fade_n};
+
+  int16_t s0 = decode_clean_sample(&dec, &cond, 0);
+  int16_t s1 =
+      clip->sample_count > 1 ? decode_clean_sample(&dec, &cond, 1) : 0;
   uint32_t src_idx = 0;
+  uint32_t out_rate = rate ? rate : VOICE_PROMPT_SAMPLE_RATE;
   // 16.16 fixed-point phase step from 16 kHz source to current I2S rate.
-  uint32_t step_fp = (uint32_t)(((uint64_t)VOICE_PROMPT_SAMPLE_RATE << 16) /
-                                (rate ? rate : VOICE_PROMPT_SAMPLE_RATE));
+  uint32_t step_fp =
+      (uint32_t)(((uint64_t)VOICE_PROMPT_SAMPLE_RATE << 16) / out_rate);
   if (step_fp == 0)
     step_fp = 1;
+  // Gentle post-interpolation smoothing when upsampling 16 kHz -> 44.1/48 kHz
+  float post_lp = 0.f;
+  const bool do_post = (out_rate > 24000);
+  const float post_a = do_post ? (1.f - expf(-6.2831853f * 6000.f / (float)out_rate)) : 1.f;
   uint64_t phase = 0;
   int16_t buf[256 * 2];
   unsigned filled = 0;
@@ -872,15 +908,22 @@ static void write_adpcm_clip(const voice_prompt_clip_t *clip, uint32_t rate) {
     uint32_t need = (uint32_t)(phase >> 16);
     while (src_idx < need && src_idx < clip->sample_count) {
       s0 = s1;
-      s1 = ima_next(&dec);
       src_idx++;
+      s1 = (src_idx + 1 < clip->sample_count)
+               ? decode_clean_sample(&dec, &cond, src_idx + 1)
+               : 0;
     }
     if (src_idx >= clip->sample_count)
       break;
     uint32_t frac = (uint32_t)(phase & 0xFFFFu);
-    int32_t v = s0 + (((int32_t)(s1 - s0) * (int32_t)frac) >> 16);
-    buf[2 * filled] = (int16_t)v;
-    buf[2 * filled + 1] = (int16_t)v;
+    float fv = (float)(s0 + (((int32_t)(s1 - s0) * (int32_t)frac) >> 16));
+    if (do_post) {
+      post_lp += post_a * (fv - post_lp);
+      fv = post_lp;
+    }
+    int16_t iv = (int16_t)lroundf(fv);
+    buf[2 * filled] = iv;
+    buf[2 * filled + 1] = iv;
     filled++;
     phase += step_fp;
     if (filled == 256) {

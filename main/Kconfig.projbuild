@@ -29,9 +29,9 @@ config SPEAKER_LRC_BASE
 config SPEAKER_PA_TRIM
     int "Power amplifier attenuation (1.5 dB steps)"
     range 0 12
-    default 0
+    default 3
 config SPEAKER_DSP
-    bool "Small speaker: mono, 160 Hz high pass and soft limiter"
+    bool "Small speaker: mono, 260 Hz high pass and zero-THD envelope limiter"
     default y
 config SPEAKER_MIC_GAIN
     int "Microphone PGA gain (3 dB steps)"
